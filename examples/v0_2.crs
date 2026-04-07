@@ -1,0 +1,12 @@
+module examples.v0_2
+
+define scoreMap as alias of map of text to integer
+
+define function displayScore
+    given scores as scoreMap
+    and name as text
+    return integer
+begin
+    let maybeScore = get(scores, name)
+    return valueOr(maybeScore, 0)
+end

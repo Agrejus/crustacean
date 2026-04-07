@@ -1,0 +1,9 @@
+module examples.math.add
+
+export define function add
+    given left as integer
+    and right as integer
+    return integer
+begin
+    return left + right
+end

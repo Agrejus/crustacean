@@ -1,0 +1,28 @@
+[workspace]
+members = [
+    "crates/crustc",
+    "crates/crustacean_ast",
+    "crates/crustacean_backend_cs",
+    "crates/crustacean_backend_go",
+    "crates/crustacean_backend_java",
+    "crates/crustacean_backend_js",
+    "crates/crustacean_backend_py",
+    "crates/crustacean_backend_ts",
+    "crates/crustacean_diag",
+    "crates/crustacean_formatter",
+    "crates/crustacean_hir",
+    "crates/crustacean_lexer",
+    "crates/crustacean_lowering",
+    "crates/crustacean_parser",
+    "crates/crustacean_source",
+    "crates/crustacean_types",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }

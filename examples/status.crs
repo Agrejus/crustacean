@@ -1,0 +1,18 @@
+module examples.status
+
+export define orderStatus as enum with
+    pending
+    paid
+    cancelled
+end
+
+export define function normalizeStatus
+    given wasPaid as boolean
+    return orderStatus
+begin
+    if wasPaid then
+        return orderStatus.paid
+    end
+
+    return orderStatus.pending
+end

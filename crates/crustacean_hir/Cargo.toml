@@ -1,0 +1,11 @@
+[package]
+name = "crustacean_hir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crustacean_types = { path = "../crustacean_types" }
+
+[lib]
+path = "src/lib.rs"

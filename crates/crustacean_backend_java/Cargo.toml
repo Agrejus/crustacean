@@ -1,0 +1,17 @@
+[package]
+name = "crustacean_backend_java"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crustacean_hir = { path = "../crustacean_hir" }
+crustacean_types = { path = "../crustacean_types" }
+
+[dev-dependencies]
+crustacean_lowering = { path = "../crustacean_lowering" }
+crustacean_parser = { path = "../crustacean_parser" }
+crustacean_source = { path = "../crustacean_source" }
+
+[lib]
+path = "src/lib.rs"

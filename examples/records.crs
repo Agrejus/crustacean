@@ -1,0 +1,18 @@
+module examples.records
+
+define user as record with
+    id as integer
+    name as text
+    active as boolean
+end
+
+export define function createUser
+    given id as integer
+    and name as text
+    return user
+begin
+    return user with
+        id = id
+        name = name
+        active = true
+end

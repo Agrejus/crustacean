@@ -1,0 +1,23 @@
+[package]
+name = "crustc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+crustacean_backend_cs = { path = "../crustacean_backend_cs" }
+crustacean_backend_go = { path = "../crustacean_backend_go" }
+crustacean_backend_java = { path = "../crustacean_backend_java" }
+crustacean_backend_js = { path = "../crustacean_backend_js" }
+crustacean_backend_py = { path = "../crustacean_backend_py" }
+crustacean_backend_ts = { path = "../crustacean_backend_ts" }
+crustacean_formatter = { path = "../crustacean_formatter" }
+crustacean_lexer = { path = "../crustacean_lexer" }
+crustacean_lowering = { path = "../crustacean_lowering" }
+crustacean_parser = { path = "../crustacean_parser" }
+crustacean_source = { path = "../crustacean_source" }
+
+[[bin]]
+name = "crustc"
+path = "src/main.rs"

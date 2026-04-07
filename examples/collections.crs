@@ -1,0 +1,18 @@
+module examples.collections
+
+export define function lookupScore
+    given name as text
+    return integer
+begin
+    let numbers as list of integer = [1, 2, 3]
+    let scores as map of text to integer = {
+        "ada": 10,
+        "grace": 9
+    }
+
+    if name == "numbers" then
+        return numbers[1]
+    end
+
+    return scores[name]
+end

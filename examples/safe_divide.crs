@@ -1,0 +1,13 @@
+module examples.result
+
+export define function safeDivide
+    given left as decimal
+    and right as decimal
+    return result of decimal or text
+begin
+    if right == 0.0 then
+        return error "division by zero"
+    end
+
+    return ok (left / right)
+end

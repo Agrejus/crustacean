@@ -1,0 +1,8 @@
+module examples.hello
+
+export define function greet
+    given name as text
+    return text
+begin
+    return "Hello, " + name
+end

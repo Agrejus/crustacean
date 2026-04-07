@@ -1,0 +1,30 @@
+module examples.v0_3
+
+use app.math exposing add, subtract
+
+define function first of T
+    given items as list of T
+    return optional T
+begin
+    return get(items, 0)
+end
+
+define authResult as enum with
+    success integer
+    invalidPassword
+    lockedOut text
+end
+
+define function authCode
+    given auth as authResult
+    return integer
+begin
+    match auth
+        when success userId then
+            return userId
+        when invalidPassword then
+            return 0
+        when lockedOut reason then
+            return 0
+    end
+end
