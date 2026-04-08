@@ -1,0 +1,31 @@
+module examples.http
+
+function fetchUsers
+    visibility public
+    parameter client as httpClient
+    returns result of httpResponse or text
+begin
+    let request as httpRequest = (httpRequest with
+        method = "GET"
+        path = "/users"
+        headers = map
+        begin
+        end
+        body = ""
+    )
+    return call sendHttp with client, request
+end
+
+function responseBody
+    visibility public
+    parameter client as httpClient
+    returns text
+begin
+    let result as result of httpResponse or text = call fetchUsers with client
+    match result
+        when ok response then
+            return response.body
+        when error message then
+            return message
+    end
+end

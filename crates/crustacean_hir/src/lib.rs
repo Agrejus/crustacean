@@ -20,6 +20,12 @@ pub struct UseDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalBindingDecl {
+    pub package_alias: String,
+    pub member_path: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeAliasDecl {
     pub line: usize,
     pub name: String,
@@ -71,6 +77,9 @@ pub struct FunctionDecl {
     pub line: usize,
     pub name: String,
     pub exported: bool,
+    pub is_pure: bool,
+    pub runs_asynchronously: bool,
+    pub external_binding: Option<ExternalBindingDecl>,
     pub type_params: Vec<String>,
     pub parameters: Vec<ParamDecl>,
     pub return_type: Type,
@@ -101,6 +110,13 @@ pub enum Stmt {
     Set {
         line: usize,
         name: String,
+        value: Expr,
+    },
+    SetCollection {
+        line: usize,
+        collection: Expr,
+        access: CollectionAccessKind,
+        index: Expr,
         value: Expr,
     },
     If {
@@ -152,6 +168,15 @@ pub enum ExprKind {
     Name(String),
     List(Vec<Expr>),
     Map(Vec<MapEntryExpr>),
+    Pair {
+        first: Box<Expr>,
+        second: Box<Expr>,
+    },
+    Lambda {
+        parameters: Vec<ParamDecl>,
+        return_type: Type,
+        body: Box<Expr>,
+    },
     EnumValue {
         enum_name: String,
         type_arguments: Vec<Type>,
@@ -166,6 +191,10 @@ pub enum ExprKind {
     Call {
         callee: Box<Expr>,
         arguments: Vec<Expr>,
+        asynchronously: bool,
+    },
+    Wait {
+        expr: Box<Expr>,
     },
     Member {
         base: Box<Expr>,
@@ -195,6 +224,12 @@ pub enum ExprKind {
     Error(Box<Expr>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionAccessKind {
+    AtIndex,
+    ForKey,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchArm {
     pub line: usize,
@@ -210,6 +245,11 @@ pub struct MatchPattern {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatchPatternKind {
+    Wildcard,
+    Integer(i64),
+    Decimal(String),
+    Boolean(bool),
+    Text(String),
     Some(Option<String>),
     None,
     Ok(Option<String>),
@@ -228,6 +268,24 @@ pub enum BuiltinCallKind {
     Contains,
     Append,
     ToText,
+    ToJson,
+    StartsWith,
+    EndsWith,
+    Trim,
+    Join,
+    Uppercase,
+    Lowercase,
+    Split,
+    ReplaceAll,
+    CurrentUnixSeconds,
+    CurrentUnixMilliseconds,
+    Absolute,
+    Minimum,
+    Maximum,
+    Transform,
+    Filter,
+    SendHttp,
+    ReadTextFile,
     Get,
     IsSome,
     IsNone,

@@ -1,0 +1,20 @@
+module examples.pairs
+
+function buildPair
+    visibility public
+    returns pair of integer and text
+begin
+    return pair
+    begin
+        first 1
+        second "ada"
+    end
+end
+
+function describe
+    visibility public
+    returns text
+begin
+    let info as pair of integer and text = call buildPair
+    return info.second
+end

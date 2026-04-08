@@ -38,9 +38,10 @@ Do not implement `v0.3` features until these decisions are written and accepted:
 Function:
 
 ```text
-define function first of T
-    given items as list of T
-    return optional T
+function first of T
+    visibility private
+    parameter items as list of T
+    returns optional T
 begin
     return get(items, 0)
 end

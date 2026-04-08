@@ -1,9 +1,10 @@
 module examples.result
 
-export define function safeDivide
-    given left as decimal
-    and right as decimal
-    return result of decimal or text
+function safeDivide
+    visibility public
+    parameter left as decimal
+    parameter right as decimal
+    returns result of decimal or text
 begin
     if right == 0.0 then
         return error "division by zero"

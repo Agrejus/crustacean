@@ -1,18 +1,28 @@
 module examples.collections
 
-export define function lookupScore
-    given name as text
-    return integer
+function lookupScore
+    visibility public
+    parameter name as text
+    returns integer
 begin
-    let numbers as list of integer = [1, 2, 3]
-    let scores as map of text to integer = {
-        "ada": 10,
-        "grace": 9
-    }
-
-    if name == "numbers" then
-        return numbers[1]
+    let numbers as list of integer = list
+    begin
+        value 1
+        value 2
+        value 3
+    end
+    let scores as map of text to integer = map
+    begin
+        key "ada" value 10
+        key "grace" value 9
     end
 
-    return scores[name]
+    set value in numbers at index 1 to 99
+    set value in scores for key "ada" to 11
+
+    if name == "numbers" then
+        return value in numbers at index 1
+    end
+
+    return value in scores for key name
 end

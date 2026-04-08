@@ -26,6 +26,13 @@ pub fn emit_module(module: &hir::Module) -> String {
         ));
     }
 
+    if module_uses_pair(module) {
+        out.push_str(&indent_block(
+            "public record CrustPair<TFirst, TSecond>(TFirst first, TSecond second) {}\n\n",
+            1,
+        ));
+    }
+
     if module_uses_indexing(module) {
         out.push_str(&indent_block(
             "private static final class CrustRuntime {\n    private static <T> T crustGetList(List<T> value, int index) {\n        if (index < 0 || index >= value.size()) {\n            throw new IndexOutOfBoundsException(\"list index out of range\");\n        }\n        return value.get(index);\n    }\n\n    private static <K, V> V crustGetMap(Map<K, V> value, K key) {\n        if (!value.containsKey(key)) {\n            throw new NoSuchElementException(\"map key not found\");\n        }\n        return value.get(key);\n    }\n}\n\n",
@@ -43,6 +50,33 @@ pub fn emit_module(module: &hir::Module) -> String {
     if module_uses_append(module) {
         out.push_str(&indent_block(
             "private static <T> ArrayList<T> crustAppend(List<T> value, T item) {\n    var result = new ArrayList<T>(value);\n    result.add(item);\n    return result;\n}\n\n",
+            1,
+        ));
+    }
+
+    if module_uses_transform(module) || module_uses_filter(module) {
+        out.push_str(&indent_block(
+            "private static <TIn, TOut> ArrayList<TOut> crustTransform(List<TIn> value, java.util.function.Function<TIn, TOut> transform) {\n    var result = new ArrayList<TOut>(value.size());\n    for (var item : value) {\n        result.add(transform.apply(item));\n    }\n    return result;\n}\n\nprivate static <T> ArrayList<T> crustFilter(List<T> value, java.util.function.Function<T, Boolean> predicate) {\n    var result = new ArrayList<T>();\n    for (var item : value) {\n        if (predicate.apply(item)) {\n            result.add(item);\n        }\n    }\n    return result;\n}\n\n",
+            1,
+        ));
+    }
+
+    if module_uses_to_json(module) {
+        out.push_str(&indent_block(
+            "private static String crustJsonText(String value) {\n    return \"\\\"\" + value\n        .replace(\"\\\\\", \"\\\\\\\\\")\n        .replace(\"\\\"\", \"\\\\\\\"\")\n        .replace(\"\\n\", \"\\\\n\")\n        .replace(\"\\r\", \"\\\\r\")\n        .replace(\"\\t\", \"\\\\t\")\n        .replace(\"\\b\", \"\\\\b\")\n        .replace(\"\\f\", \"\\\\f\") + \"\\\"\";\n}\n\nprivate static <T> String crustJsonList(List<T> value, java.util.function.Function<T, String> serializeItem) {\n    var parts = new ArrayList<String>(value.size());\n    for (var item : value) {\n        parts.add(serializeItem.apply(item));\n    }\n    return \"[\" + String.join(\",\", parts) + \"]\";\n}\n\nprivate static <T> String crustJsonMap(Map<String, T> value, java.util.function.Function<T, String> serializeValue) {\n    var keys = new ArrayList<String>(value.keySet());\n    Collections.sort(keys);\n    var parts = new ArrayList<String>(keys.size());\n    for (var key : keys) {\n        parts.add(crustJsonText(key) + \":\" + serializeValue.apply(value.get(key)));\n    }\n    return \"{\" + String.join(\",\", parts) + \"}\";\n}\n\n",
+            1,
+        ));
+    }
+
+    if module_uses_send_http(module) {
+        out.push_str(&indent_block(
+            "private static CrustResult<HttpResponse, String> crustSendHttp(HttpClient client, HttpRequest request) {\n    try {\n        var builder = java.net.http.HttpRequest.newBuilder()\n            .uri(java.net.URI.create(client.baseUrl() + request.path()));\n        request.headers().forEach(builder::header);\n        if (request.method().equals(\"GET\")) {\n            builder.GET();\n        } else if (request.method().equals(\"DELETE\")) {\n            builder.DELETE();\n        } else {\n            builder.method(request.method(), java.net.http.HttpRequest.BodyPublishers.ofString(request.body()));\n        }\n        var response = java.net.http.HttpClient.newHttpClient()\n            .send(builder.build(), java.net.http.HttpResponse.BodyHandlers.ofString());\n        var headers = new LinkedHashMap<String, String>();\n        response.headers().map().forEach((key, values) -> headers.put(key, String.join(\",\", values)));\n        return CrustResult.okValue(new HttpResponse(response.statusCode(), headers, response.body()));\n    } catch (Exception error) {\n        return CrustResult.errorValue(error.getMessage());\n    }\n}\n\n",
+            1,
+        ));
+    }
+    if module_uses_read_text_file(module) {
+        out.push_str(&indent_block(
+            "private static CrustResult<String, String> crustReadTextFile(FileSystem fileSystem, String filePath) {\n    try {\n        var fullPath = java.nio.file.Path.of(fileSystem.basePath(), filePath);\n        return CrustResult.okValue(java.nio.file.Files.readString(fullPath));\n    } catch (Exception error) {\n        return CrustResult.errorValue(error.getMessage());\n    }\n}\n\n",
             1,
         ));
     }
@@ -216,6 +250,26 @@ fn emit_stmt(statement: &hir::Stmt, depth: usize) -> String {
         hir::Stmt::Set { name, value, .. } => {
             format!("{indent}{} = {};\n", to_camel_case(name), emit_expr(value))
         }
+        hir::Stmt::SetCollection {
+            collection,
+            access,
+            index,
+            value,
+            ..
+        } => match access {
+            hir::CollectionAccessKind::AtIndex => format!(
+                "{indent}{}.set({}, {});\n",
+                emit_expr(collection),
+                emit_expr(index),
+                emit_expr(value)
+            ),
+            hir::CollectionAccessKind::ForKey => format!(
+                "{indent}{}.put({}, {});\n",
+                emit_expr(collection),
+                emit_expr(index),
+                emit_expr(value)
+            ),
+        },
         hir::Stmt::If {
             condition,
             then_block,
@@ -311,6 +365,20 @@ fn emit_expr(expr: &hir::Expr) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        hir::ExprKind::Pair { first, second } => {
+            format!("new CrustPair<>({}, {})", emit_expr(first), emit_expr(second))
+        }
+        hir::ExprKind::Lambda {
+            parameters, body, ..
+        } => format!(
+            "(({}) -> {})",
+            parameters
+                .iter()
+                .map(|param| param.name.clone())
+                .collect::<Vec<_>>()
+                .join(", "),
+            emit_expr(body)
+        ),
         hir::ExprKind::EnumValue {
             enum_name,
             variant_name,
@@ -337,14 +405,17 @@ fn emit_expr(expr: &hir::Expr) -> String {
             }
         }
         hir::ExprKind::BuiltinCall { kind, arguments } => emit_builtin_call(kind, arguments),
-        hir::ExprKind::Call { callee, arguments } => format!(
+        hir::ExprKind::Call { callee, arguments, .. } => format!(
             "{}({})",
             emit_expr(callee),
             arguments.iter().map(emit_expr).collect::<Vec<_>>().join(", ")
         ),
-        hir::ExprKind::Member { base, member } => {
-            format!("{}.{}", emit_expr(base), to_camel_case(member))
-        }
+        hir::ExprKind::Wait { expr } => emit_expr(expr),
+        hir::ExprKind::Member { base, member } => match &base.ty {
+            Type::Pair(_, _) if member == "first" => format!("{}.first()", emit_expr(base)),
+            Type::Pair(_, _) if member == "second" => format!("{}.second()", emit_expr(base)),
+            _ => format!("{}.{}", emit_expr(base), to_camel_case(member)),
+        },
         hir::ExprKind::Index { base, index } => match &base.ty {
             Type::Map(_, _) => format!("CrustRuntime.crustGetMap({}, {})", emit_expr(base), emit_expr(index)),
             Type::List(_) => format!("CrustRuntime.crustGetList({}, {})", emit_expr(base), emit_expr(index)),
@@ -413,6 +484,63 @@ fn emit_builtin_call(kind: &hir::BuiltinCallKind, arguments: &[hir::Expr]) -> St
             emit_expr(&arguments[1])
         ),
         hir::BuiltinCallKind::ToText => format!("String.valueOf({})", emit_expr(&arguments[0])),
+        hir::BuiltinCallKind::ToJson => emit_json_expr(&arguments[0]),
+        hir::BuiltinCallKind::SendHttp => format!(
+            "crustSendHttp({}, {})",
+            emit_expr(&arguments[0]),
+            emit_expr(&arguments[1])
+        ),
+        hir::BuiltinCallKind::ReadTextFile => format!(
+            "crustReadTextFile({}, {})",
+            emit_expr(&arguments[0]),
+            emit_expr(&arguments[1])
+        ),
+        hir::BuiltinCallKind::StartsWith => format!(
+            "{}.startsWith({})",
+            emit_expr(&arguments[0]),
+            emit_expr(&arguments[1])
+        ),
+        hir::BuiltinCallKind::EndsWith => format!(
+            "{}.endsWith({})",
+            emit_expr(&arguments[0]),
+            emit_expr(&arguments[1])
+        ),
+        hir::BuiltinCallKind::Trim => format!("{}.trim()", emit_expr(&arguments[0])),
+        hir::BuiltinCallKind::Join => {
+            format!("String.join({}, {})", emit_expr(&arguments[1]), emit_expr(&arguments[0]))
+        }
+        hir::BuiltinCallKind::Uppercase => format!("{}.toUpperCase()", emit_expr(&arguments[0])),
+        hir::BuiltinCallKind::Lowercase => format!("{}.toLowerCase()", emit_expr(&arguments[0])),
+        hir::BuiltinCallKind::Split => format!(
+            "new ArrayList<>(Arrays.asList({}.split({})))",
+            emit_expr(&arguments[0]),
+            emit_expr(&arguments[1])
+        ),
+        hir::BuiltinCallKind::ReplaceAll => format!(
+            "{}.replace({}, {})",
+            emit_expr(&arguments[0]),
+            emit_expr(&arguments[1]),
+            emit_expr(&arguments[2])
+        ),
+        hir::BuiltinCallKind::CurrentUnixSeconds => {
+            String::from("java.time.Instant.now().getEpochSecond()")
+        }
+        hir::BuiltinCallKind::CurrentUnixMilliseconds => {
+            String::from("java.time.Instant.now().toEpochMilli()")
+        }
+        hir::BuiltinCallKind::Absolute => format!("Math.abs({})", emit_expr(&arguments[0])),
+        hir::BuiltinCallKind::Minimum => {
+            format!("Math.min({}, {})", emit_expr(&arguments[0]), emit_expr(&arguments[1]))
+        }
+        hir::BuiltinCallKind::Maximum => {
+            format!("Math.max({}, {})", emit_expr(&arguments[0]), emit_expr(&arguments[1]))
+        }
+        hir::BuiltinCallKind::Transform => {
+            format!("crustTransform({}, {})", emit_expr(&arguments[0]), emit_expr(&arguments[1]))
+        }
+        hir::BuiltinCallKind::Filter => {
+            format!("crustFilter({}, {})", emit_expr(&arguments[0]), emit_expr(&arguments[1]))
+        }
         hir::BuiltinCallKind::Get => match arguments[0].ty {
             Type::Map(_, _) => format!(
                 "CrustSafeRuntime.crustGetMapOptional({}, {})",
@@ -434,6 +562,27 @@ fn emit_builtin_call(kind: &hir::BuiltinCallKind, arguments: &[hir::Expr]) -> St
         ),
         hir::BuiltinCallKind::IsOk => format!("{}.kind().equals(\"ok\")", emit_expr(&arguments[0])),
         hir::BuiltinCallKind::IsError => format!("{}.kind().equals(\"error\")", emit_expr(&arguments[0])),
+    }
+}
+
+fn emit_json_expr(expr: &hir::Expr) -> String {
+    let value = emit_expr(expr);
+    emit_json_value(&value, &expr.ty)
+}
+
+fn emit_json_value(value: &str, ty: &Type) -> String {
+    match ty {
+        Type::Integer | Type::Decimal | Type::Boolean => format!("String.valueOf({value})"),
+        Type::Text => format!("crustJsonText({value})"),
+        Type::List(item) => {
+            let item_json = emit_json_value("item", item);
+            format!("crustJsonList({value}, item -> {item_json})")
+        }
+        Type::Map(key, item) if key.as_ref() == &Type::Text => {
+            let item_json = emit_json_value("entryValue", item);
+            format!("crustJsonMap({value}, entryValue -> {item_json})")
+        }
+        _ => unreachable!("unsupported type for JSON emission: {}", ty.display_name()),
     }
 }
 
@@ -461,6 +610,8 @@ fn emit_type(ty: &Type) -> String {
         Type::Boolean => String::from("Boolean"),
         Type::Text => String::from("String"),
         Type::Nothing => String::from("void"),
+        Type::Function(_, _) => String::from("Object"),
+        Type::Pair(first, second) => format!("CrustPair<{}, {}>", emit_type(first), emit_type(second)),
         Type::Named(name) => to_pascal_case(name),
         Type::Applied(name, arguments) => format!(
             "{}<{}>",
@@ -468,6 +619,7 @@ fn emit_type(ty: &Type) -> String {
             arguments.iter().map(emit_type).collect::<Vec<_>>().join(", ")
         ),
         Type::TypeParam(name) => name.clone(),
+        Type::Task(inner) => emit_type(inner),
         Type::List(item) => format!("ArrayList<{}>", emit_type(item)),
         Type::Map(key, value) => format!("HashMap<{}, {}>", emit_type(key), emit_type(value)),
         Type::Optional(inner) => format!("CrustOption<{}>", emit_type(inner)),
@@ -561,6 +713,11 @@ fn emit_match_condition(
     pattern: &hir::MatchPattern,
 ) -> (String, Option<(String, String)>) {
     match &pattern.kind {
+        hir::MatchPatternKind::Wildcard => (String::from("true"), None),
+        hir::MatchPatternKind::Integer(value) => (format!("{subject_expr}.equals({value})"), None),
+        hir::MatchPatternKind::Decimal(value) => (format!("{subject_expr}.equals({value})"), None),
+        hir::MatchPatternKind::Boolean(value) => (format!("{subject_expr}.equals({value})"), None),
+        hir::MatchPatternKind::Text(value) => (format!("{subject_expr}.equals({value:?})"), None),
         hir::MatchPatternKind::Some(binding) => (
             format!("{subject_expr}.kind().equals(\"some\")"),
             binding
@@ -634,11 +791,27 @@ fn module_uses_result(module: &hir::Module) -> bool {
         .any(type_uses_result)
 }
 
+fn module_uses_pair(module: &hir::Module) -> bool {
+    module
+        .records
+        .iter()
+        .flat_map(|record| record.fields.iter().map(|field| &field.ty))
+        .chain(module.functions.iter().flat_map(|function| {
+            function
+                .parameters
+                .iter()
+                .map(|param| &param.ty)
+                .chain(std::iter::once(&function.return_type))
+        }))
+        .any(type_uses_pair)
+}
+
 fn type_uses_option(ty: &Type) -> bool {
     match ty {
         Type::Optional(_) => true,
         Type::Applied(_, arguments) => arguments.iter().any(type_uses_option),
         Type::List(inner) => type_uses_option(inner),
+        Type::Pair(first, second) => type_uses_option(first) || type_uses_option(second),
         Type::Map(key, value) => type_uses_option(key) || type_uses_option(value),
         Type::Result(ok, error) => type_uses_option(ok) || type_uses_option(error),
         _ => false,
@@ -650,8 +823,24 @@ fn type_uses_result(ty: &Type) -> bool {
         Type::Result(_, _) => true,
         Type::Applied(_, arguments) => arguments.iter().any(type_uses_result),
         Type::List(inner) => type_uses_result(inner),
+        Type::Pair(first, second) => type_uses_result(first) || type_uses_result(second),
         Type::Map(key, value) => type_uses_result(key) || type_uses_result(value),
         Type::Optional(inner) => type_uses_result(inner),
+        _ => false,
+    }
+}
+
+fn type_uses_pair(ty: &Type) -> bool {
+    match ty {
+        Type::Pair(_, _) => true,
+        Type::Function(parameters, return_type) => {
+            parameters.iter().any(type_uses_pair) || type_uses_pair(return_type)
+        }
+        Type::Applied(_, arguments) => arguments.iter().any(type_uses_pair),
+        Type::Task(inner) | Type::List(inner) | Type::Optional(inner) => type_uses_pair(inner),
+        Type::Map(key, value) | Type::Result(key, value) => {
+            type_uses_pair(key) || type_uses_pair(value)
+        }
         _ => false,
     }
 }
@@ -668,6 +857,41 @@ fn module_uses_append(module: &hir::Module) -> bool {
     module.functions.iter().any(|function| block_uses_append(&function.body))
 }
 
+fn module_uses_transform(module: &hir::Module) -> bool {
+    module
+        .functions
+        .iter()
+        .any(|function| block_uses_builtin_kind(&function.body, hir::BuiltinCallKind::Transform))
+}
+
+fn module_uses_filter(module: &hir::Module) -> bool {
+    module
+        .functions
+        .iter()
+        .any(|function| block_uses_builtin_kind(&function.body, hir::BuiltinCallKind::Filter))
+}
+
+fn module_uses_to_json(module: &hir::Module) -> bool {
+    module
+        .functions
+        .iter()
+        .any(|function| block_uses_builtin_kind(&function.body, hir::BuiltinCallKind::ToJson))
+}
+
+fn module_uses_send_http(module: &hir::Module) -> bool {
+    module
+        .functions
+        .iter()
+        .any(|function| block_uses_builtin_kind(&function.body, hir::BuiltinCallKind::SendHttp))
+}
+
+fn module_uses_read_text_file(module: &hir::Module) -> bool {
+    module
+        .functions
+        .iter()
+        .any(|function| block_uses_builtin_kind(&function.body, hir::BuiltinCallKind::ReadTextFile))
+}
+
 fn block_uses_indexing(block: &hir::Block) -> bool {
     block.statements.iter().any(stmt_uses_indexing)
 }
@@ -680,10 +904,20 @@ fn block_uses_append(block: &hir::Block) -> bool {
     block.statements.iter().any(stmt_uses_append)
 }
 
+fn block_uses_builtin_kind(block: &hir::Block, kind: hir::BuiltinCallKind) -> bool {
+    block.statements.iter().any(|statement| stmt_uses_builtin_kind(statement, &kind))
+}
+
 fn stmt_uses_indexing(statement: &hir::Stmt) -> bool {
     match statement {
         hir::Stmt::Let { value, .. } => expr_uses_indexing(value),
         hir::Stmt::Set { value, .. } => expr_uses_indexing(value),
+        hir::Stmt::SetCollection {
+            collection,
+            index,
+            value,
+            ..
+        } => expr_uses_indexing(collection) || expr_uses_indexing(index) || expr_uses_indexing(value),
         hir::Stmt::If {
             condition,
             then_block,
@@ -712,6 +946,12 @@ fn stmt_uses_safe_get(statement: &hir::Stmt) -> bool {
     match statement {
         hir::Stmt::Let { value, .. } => expr_uses_safe_get(value),
         hir::Stmt::Set { value, .. } => expr_uses_safe_get(value),
+        hir::Stmt::SetCollection {
+            collection,
+            index,
+            value,
+            ..
+        } => expr_uses_safe_get(collection) || expr_uses_safe_get(index) || expr_uses_safe_get(value),
         hir::Stmt::If {
             condition,
             then_block,
@@ -740,6 +980,12 @@ fn stmt_uses_append(statement: &hir::Stmt) -> bool {
     match statement {
         hir::Stmt::Let { value, .. } => expr_uses_append(value),
         hir::Stmt::Set { value, .. } => expr_uses_append(value),
+        hir::Stmt::SetCollection {
+            collection,
+            index,
+            value,
+            ..
+        } => expr_uses_append(collection) || expr_uses_append(index) || expr_uses_append(value),
         hir::Stmt::If {
             condition,
             then_block,
@@ -764,6 +1010,49 @@ fn stmt_uses_append(statement: &hir::Stmt) -> bool {
     }
 }
 
+fn stmt_uses_builtin_kind(statement: &hir::Stmt, kind: &hir::BuiltinCallKind) -> bool {
+    match statement {
+        hir::Stmt::Let { value, .. } => expr_uses_builtin_kind(value, kind),
+        hir::Stmt::Set { value, .. } => expr_uses_builtin_kind(value, kind),
+        hir::Stmt::SetCollection {
+            collection,
+            index,
+            value,
+            ..
+        } => expr_uses_builtin_kind(collection, kind)
+            || expr_uses_builtin_kind(index, kind)
+            || expr_uses_builtin_kind(value, kind),
+        hir::Stmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            expr_uses_builtin_kind(condition, kind)
+                || block_uses_builtin_kind(then_block, kind.clone())
+                || else_block
+                    .as_ref()
+                    .is_some_and(|block| block_uses_builtin_kind(block, kind.clone()))
+        }
+        hir::Stmt::While { condition, body, .. } => {
+            expr_uses_builtin_kind(condition, kind) || block_uses_builtin_kind(body, kind.clone())
+        }
+        hir::Stmt::ForEach { iterable, body, .. } => {
+            expr_uses_builtin_kind(iterable, kind) || block_uses_builtin_kind(body, kind.clone())
+        }
+        hir::Stmt::Return { value, .. } => value
+            .as_ref()
+            .is_some_and(|value| expr_uses_builtin_kind(value, kind)),
+        hir::Stmt::Match { subject, arms, .. } => {
+            expr_uses_builtin_kind(subject, kind)
+                || arms
+                    .iter()
+                    .any(|arm| block_uses_builtin_kind(&arm.body, kind.clone()))
+        }
+        hir::Stmt::Expr { expr, .. } => expr_uses_builtin_kind(expr, kind),
+    }
+}
+
 fn expr_uses_indexing(expr: &hir::Expr) -> bool {
     match &expr.kind {
         hir::ExprKind::Index { .. } => true,
@@ -771,10 +1060,15 @@ fn expr_uses_indexing(expr: &hir::Expr) -> bool {
         hir::ExprKind::Map(entries) => entries
             .iter()
             .any(|entry| expr_uses_indexing(&entry.key) || expr_uses_indexing(&entry.value)),
+        hir::ExprKind::Pair { first, second } => {
+            expr_uses_indexing(first) || expr_uses_indexing(second)
+        }
+        hir::ExprKind::Lambda { body, .. } => expr_uses_indexing(body),
         hir::ExprKind::BuiltinCall { arguments, .. } => arguments.iter().any(expr_uses_indexing),
-        hir::ExprKind::Call { callee, arguments } => {
+        hir::ExprKind::Call { callee, arguments, .. } => {
             expr_uses_indexing(callee) || arguments.iter().any(expr_uses_indexing)
         }
+        hir::ExprKind::Wait { expr } => expr_uses_indexing(expr),
         hir::ExprKind::Member { base, .. } => expr_uses_indexing(base),
         hir::ExprKind::Unary { expr, .. } => expr_uses_indexing(expr),
         hir::ExprKind::Binary { left, right, .. } => {
@@ -807,9 +1101,14 @@ fn expr_uses_safe_get(expr: &hir::Expr) -> bool {
         hir::ExprKind::Map(entries) => entries
             .iter()
             .any(|entry| expr_uses_safe_get(&entry.key) || expr_uses_safe_get(&entry.value)),
-        hir::ExprKind::Call { callee, arguments } => {
+        hir::ExprKind::Pair { first, second } => {
+            expr_uses_safe_get(first) || expr_uses_safe_get(second)
+        }
+        hir::ExprKind::Lambda { body, .. } => expr_uses_safe_get(body),
+        hir::ExprKind::Call { callee, arguments, .. } => {
             expr_uses_safe_get(callee) || arguments.iter().any(expr_uses_safe_get)
         }
+        hir::ExprKind::Wait { expr } => expr_uses_safe_get(expr),
         hir::ExprKind::Member { base, .. } => expr_uses_safe_get(base),
         hir::ExprKind::Index { base, index } => {
             expr_uses_safe_get(base) || expr_uses_safe_get(index)
@@ -845,9 +1144,14 @@ fn expr_uses_append(expr: &hir::Expr) -> bool {
         hir::ExprKind::Map(entries) => entries
             .iter()
             .any(|entry| expr_uses_append(&entry.key) || expr_uses_append(&entry.value)),
-        hir::ExprKind::Call { callee, arguments } => {
+        hir::ExprKind::Pair { first, second } => {
+            expr_uses_append(first) || expr_uses_append(second)
+        }
+        hir::ExprKind::Lambda { body, .. } => expr_uses_append(body),
+        hir::ExprKind::Call { callee, arguments, .. } => {
             expr_uses_append(callee) || arguments.iter().any(expr_uses_append)
         }
+        hir::ExprKind::Wait { expr } => expr_uses_append(expr),
         hir::ExprKind::Member { base, .. } => expr_uses_append(base),
         hir::ExprKind::Index { base, index } => {
             expr_uses_append(base) || expr_uses_append(index)
@@ -862,6 +1166,49 @@ fn expr_uses_append(expr: &hir::Expr) -> bool {
         hir::ExprKind::Some(value)
         | hir::ExprKind::Ok(value)
         | hir::ExprKind::Error(value) => expr_uses_append(value),
+        hir::ExprKind::Integer(_)
+        | hir::ExprKind::Decimal(_)
+        | hir::ExprKind::Boolean(_)
+        | hir::ExprKind::Text(_)
+        | hir::ExprKind::Name(_)
+        | hir::ExprKind::EnumValue { .. }
+        | hir::ExprKind::None => false,
+    }
+}
+
+fn expr_uses_builtin_kind(expr: &hir::Expr, kind: &hir::BuiltinCallKind) -> bool {
+    match &expr.kind {
+        hir::ExprKind::BuiltinCall {
+            kind: expr_kind,
+            arguments,
+        } => expr_kind == kind || arguments.iter().any(|arg| expr_uses_builtin_kind(arg, kind)),
+        hir::ExprKind::List(items) => items.iter().any(|item| expr_uses_builtin_kind(item, kind)),
+        hir::ExprKind::Map(entries) => entries.iter().any(|entry| {
+            expr_uses_builtin_kind(&entry.key, kind) || expr_uses_builtin_kind(&entry.value, kind)
+        }),
+        hir::ExprKind::Pair { first, second } => {
+            expr_uses_builtin_kind(first, kind) || expr_uses_builtin_kind(second, kind)
+        }
+        hir::ExprKind::Lambda { body, .. } => expr_uses_builtin_kind(body, kind),
+        hir::ExprKind::Call { callee, arguments, .. } => {
+            expr_uses_builtin_kind(callee, kind)
+                || arguments.iter().any(|arg| expr_uses_builtin_kind(arg, kind))
+        }
+        hir::ExprKind::Wait { expr } => expr_uses_builtin_kind(expr, kind),
+        hir::ExprKind::Member { base, .. } => expr_uses_builtin_kind(base, kind),
+        hir::ExprKind::Index { base, index } => {
+            expr_uses_builtin_kind(base, kind) || expr_uses_builtin_kind(index, kind)
+        }
+        hir::ExprKind::Unary { expr, .. } => expr_uses_builtin_kind(expr, kind),
+        hir::ExprKind::Binary { left, right, .. } => {
+            expr_uses_builtin_kind(left, kind) || expr_uses_builtin_kind(right, kind)
+        }
+        hir::ExprKind::RecordLiteral { fields, .. } => fields
+            .iter()
+            .any(|field| expr_uses_builtin_kind(&field.value, kind)),
+        hir::ExprKind::Some(value)
+        | hir::ExprKind::Ok(value)
+        | hir::ExprKind::Error(value) => expr_uses_builtin_kind(value, kind),
         hir::ExprKind::Integer(_)
         | hir::ExprKind::Decimal(_)
         | hir::ExprKind::Boolean(_)
@@ -950,9 +1297,10 @@ export define orderStatus as enum with
     cancelled
 end
 
-export define function normalizeStatus
-    given wasPaid as boolean
-    return orderStatus
+function normalizeStatus
+    visibility public
+    parameter wasPaid as boolean
+    returns orderStatus
 begin
     if wasPaid then
         return orderStatus.paid
@@ -982,21 +1330,34 @@ end
             r#"
 module examples.collections
 
-export define function lookupScore
-    given name as text
-    return integer
+function lookupScore
+    visibility public
+    parameter name as text
+    returns integer
 begin
-    let numbers as list of integer = [1, 2, 3]
-    let scores as map of text to integer = {
-        "ada": 10,
-        "grace": 9
-    }
-
-    if name == "numbers" then
-        return numbers[1]
+    let numbers as list of integer = list
+    begin
+        value 1
+        value 2
+        value 3
+    end
+    let scores as map of text to integer = map
+    begin
+        key "ada" value 10
+        key "grace" value 9
     end
 
-    return scores[name]
+    set value in numbers at index 1 to 99
+    set value in scores for key "ada" to 11
+
+    set value in numbers at index 1 to 99
+    set value in scores for key "ada" to 11
+
+    if name == "numbers" then
+        return value in numbers at index 1
+    end
+
+    return value in scores for key name
 end
 "#,
         );

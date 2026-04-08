@@ -20,6 +20,13 @@ pub struct UseDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalBindingDecl {
+    pub line: usize,
+    pub span: SourceSpan,
+    pub path: QualifiedName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decl {
     Function(FunctionDecl),
     Record(RecordDecl),
@@ -33,6 +40,9 @@ pub struct FunctionDecl {
     pub span: SourceSpan,
     pub name: String,
     pub exported: bool,
+    pub is_pure: bool,
+    pub runs_asynchronously: bool,
+    pub external_binding: Option<ExternalBindingDecl>,
     pub type_params: Vec<String>,
     pub parameters: Vec<ParamDecl>,
     pub return_type: TypeExpr,
@@ -114,6 +124,14 @@ pub enum Stmt {
         name: String,
         value: Expr,
     },
+    SetCollection {
+        line: usize,
+        span: SourceSpan,
+        collection: Expr,
+        access: CollectionAccessKind,
+        index: Expr,
+        value: Expr,
+    },
     If {
         line: usize,
         span: SourceSpan,
@@ -166,6 +184,12 @@ pub enum TypeExprKind {
         name: QualifiedName,
         arguments: Vec<TypeExpr>,
     },
+    Function {
+        parameters: Vec<TypeExpr>,
+        return_type: Box<TypeExpr>,
+    },
+    Pair(Box<TypeExpr>, Box<TypeExpr>),
+    Task(Box<TypeExpr>),
     List(Box<TypeExpr>),
     Map(Box<TypeExpr>, Box<TypeExpr>),
     Optional(Box<TypeExpr>),
@@ -197,9 +221,22 @@ pub enum ExprKind {
     Name(String),
     List(Vec<Expr>),
     Map(Vec<MapEntryExpr>),
+    Pair {
+        first: Box<Expr>,
+        second: Box<Expr>,
+    },
+    Lambda {
+        parameters: Vec<ParamDecl>,
+        return_type: TypeExpr,
+        body: Box<Expr>,
+    },
     Call {
         callee: Box<Expr>,
         arguments: Vec<Expr>,
+        asynchronously: bool,
+    },
+    Wait {
+        expr: Box<Expr>,
     },
     Member {
         base: Box<Expr>,
@@ -208,6 +245,7 @@ pub enum ExprKind {
     Index {
         base: Box<Expr>,
         index: Box<Expr>,
+        access: CollectionAccessKind,
     },
     Unary {
         op: UnaryOp,
@@ -235,6 +273,13 @@ pub enum ExprKind {
     Error(Box<Expr>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionAccessKind {
+    Unknown,
+    AtIndex,
+    ForKey,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchArm {
     pub line: usize,
@@ -252,6 +297,11 @@ pub struct MatchPattern {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatchPatternKind {
+    Wildcard,
+    Integer(i64),
+    Decimal(String),
+    Boolean(bool),
+    Text(String),
     Some(Option<String>),
     None,
     Ok(Option<String>),

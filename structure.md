@@ -1488,10 +1488,11 @@ Diagnostics quality matters a lot for LLM-assisted repair.
 Source:
 
 ```text
-define function add
-    given left as integer
-    and right as integer
-    return integer
+function add
+    visibility private
+    parameter left as integer
+    parameter right as integer
+    returns integer
 begin
     return left + right
 end
@@ -1638,10 +1639,11 @@ Then parse and print this successfully:
 ```text
 module examples.math
 
-export define function add
-    given left as integer
-    and right as integer
-    return integer
+function add
+    visibility public
+    parameter left as integer
+    parameter right as integer
+    returns integer
 begin
     return left + right
 end

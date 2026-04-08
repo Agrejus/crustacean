@@ -1,0 +1,23 @@
+[project]
+name = "external-lodash-demo"
+version = "0.1.0"
+entry = "src/main.crs"
+source_roots = ["src"]
+
+[build]
+target = "ts"
+out_dir = "dist"
+
+[packages.lodash]
+kind = "portable-alias"
+
+[targets.ts]
+out_file = "external.ts"
+
+[targets.ts.packages.lodash]
+package = "lodash"
+version = "^4"
+
+[interop.lodash]
+mode = "namespace"
+symbol = "_"

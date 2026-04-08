@@ -1,0 +1,23 @@
+module examples.files
+
+function readConfig
+    visibility public
+    parameter files as fileSystem
+    returns result of text or text
+begin
+    return call readTextFile with files, "config.txt"
+end
+
+function configText
+    visibility public
+    parameter files as fileSystem
+    returns text
+begin
+    let result as result of text or text = call readConfig with files
+    match result
+        when ok content then
+            return content
+        when error message then
+            return message
+    end
+end

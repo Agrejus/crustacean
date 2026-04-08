@@ -1093,8 +1093,8 @@ export define person as record with
 end
 
 export define method fullName for person
-    given self as person
-    return text
+    parameter self as person
+    returns text
 begin
     return self.firstName + " " + self.lastName
 end

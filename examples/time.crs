@@ -1,0 +1,23 @@
+module examples.time
+
+function issuedAtSeconds
+    visibility public
+    returns integer
+begin
+    return call currentUnixSeconds
+end
+
+function issuedAtMilliseconds
+    visibility public
+    returns integer
+begin
+    return call currentUnixMilliseconds
+end
+
+function issuedAtLabel
+    visibility public
+    returns text
+begin
+    let createdAt as integer = call currentUnixSeconds
+    return call toText with createdAt
+end

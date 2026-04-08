@@ -5,6 +5,9 @@ pub enum Type {
     Boolean,
     Text,
     Nothing,
+    Function(Vec<Type>, Box<Type>),
+    Pair(Box<Type>, Box<Type>),
+    Task(Box<Type>),
     Named(String),
     Applied(String, Vec<Type>),
     TypeParam(String),
@@ -33,6 +36,29 @@ impl Type {
             Type::Boolean => String::from("boolean"),
             Type::Text => String::from("text"),
             Type::Nothing => String::from("nothing"),
+            Type::Function(parameters, return_type) => {
+                if parameters.is_empty() {
+                    format!("function returning {}", return_type.display_name())
+                } else {
+                    format!(
+                        "function taking {} returning {}",
+                        parameters
+                            .iter()
+                            .map(Type::display_name)
+                            .collect::<Vec<_>>()
+                            .join(" and "),
+                        return_type.display_name()
+                    )
+                }
+            }
+            Type::Pair(first, second) => {
+                format!(
+                    "pair of {} and {}",
+                    first.display_name(),
+                    second.display_name()
+                )
+            }
+            Type::Task(inner) => format!("task of {}", inner.display_name()),
             Type::Named(name) => name.clone(),
             Type::Applied(name, arguments) => format!(
                 "{} of {}",

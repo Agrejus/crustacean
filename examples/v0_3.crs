@@ -2,11 +2,12 @@ module examples.v0_3
 
 use app.math exposing add, subtract
 
-define function first of T
-    given items as list of T
-    return optional T
+function first of T
+    visibility private
+    parameter items as list of T
+    returns optional T
 begin
-    return get(items, 0)
+    return call get with items, 0
 end
 
 define authResult as enum with
@@ -15,9 +16,10 @@ define authResult as enum with
     lockedOut text
 end
 
-define function authCode
-    given auth as authResult
-    return integer
+function authCode
+    visibility private
+    parameter auth as authResult
+    returns integer
 begin
     match auth
         when success userId then

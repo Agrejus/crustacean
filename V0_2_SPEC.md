@@ -59,9 +59,10 @@ Valid:
 let count = 0
 let name = "Ada"
 let active = true
-let scores = {
-    "ada": 10
-}
+let scores = map
+begin
+    key "ada" value 10
+end
 ```
 
 Still explicit:
@@ -154,9 +155,10 @@ Example:
 ```text
 define userId as alias of integer
 
-define function increment
-    given value as userId
-    return userId
+function increment
+    visibility private
+    parameter value as userId
+    returns userId
 begin
     return value + 1
 end
@@ -196,14 +198,14 @@ That is no longer acceptable once multiple backends exist.
 
 ### 5.2 Checked indexing
 
-In `v0.2`, raw indexing remains valid syntax:
+In `v0.2`, controlled-English lookup syntax is preferred:
 
 ```text
-items[0]
-scores["ada"]
+value in items at index 0
+value in scores for key "ada"
 ```
 
-But its behavior is now defined.
+Legacy symbolic indexing may still be accepted temporarily, but its behavior is now defined.
 
 List indexing:
 
@@ -244,9 +246,10 @@ Semantics:
 Example:
 
 ```text
-define function secondName
-    given names as list of text
-    return optional text
+function secondName
+    visibility private
+    parameter names as list of text
+    returns optional text
 begin
     return get(names, 1)
 end
@@ -426,9 +429,10 @@ The `v0.2` checker must enforce:
 ```text
 module examples.locals
 
-define function nextCount
-    given start as integer
-    return integer
+function nextCount
+    visibility private
+    parameter start as integer
+    returns integer
 begin
     let current = start
     return current + 1
@@ -442,9 +446,10 @@ module examples.aliases
 
 define userId as alias of integer
 
-define function increment
-    given value as userId
-    return userId
+function increment
+    visibility private
+    parameter value as userId
+    returns userId
 begin
     return value + 1
 end
@@ -455,10 +460,11 @@ end
 ```text
 module examples.safeAccess
 
-define function lookupScore
-    given scores as map of text to integer
-    and name as text
-    return optional integer
+function lookupScore
+    visibility private
+    parameter scores as map of text to integer
+    parameter name as text
+    returns optional integer
 begin
     return get(scores, name)
 end
@@ -469,9 +475,10 @@ end
 ```text
 module examples.optionHelpers
 
-define function displayName
-    given nickname as optional text
-    return text
+function displayName
+    visibility private
+    parameter nickname as optional text
+    returns text
 begin
     return valueOr(nickname, "guest")
 end

@@ -134,6 +134,50 @@ Backend guidance:
 
 This matters immediately for JavaScript and Python, and it keeps the model compatible with Rust and Swift later.
 
+### 4.1 Minimal Purity Rule
+
+The current core also defines a small effect boundary with `effects pure`.
+
+Current rule:
+
+- pure functions may not rely on operations whose portable semantics are runtime failure
+- this currently includes direct indexing and calls to functions that are not also declared pure
+- pure functions may not observe ambient runtime state such as the current wall-clock time
+- pure functions may not also be asynchronous
+
+Short-term JSON note:
+
+- the first JSON helper slice is `toJson(...)`
+- it currently applies only to the explicitly documented JSON-compatible subset
+- backends must preserve the same encoded content, including lexicographically sorted object keys
+
+Short-term HTTP note:
+
+- the first HTTP capability slice is `sendHttp(httpClient, httpRequest)`
+- the capability must be explicit in source as a value passed through parameters and calls
+- backends may implement it with small explicit helpers where reasonable
+- backends that cannot preserve the intended HTTP behavior must reject with a clear capability error
+- `effects pure` functions may not use HTTP capability operations
+
+Short-term file note:
+
+- the first file capability slice is `readTextFile(fileSystem, path)`
+- the capability must be explicit in source as a value passed through parameters and calls
+- backends may implement it with small explicit helpers where reasonable
+- `effects pure` functions may not use file capability operations
+- the initial slice is intentionally text-oriented and does not yet define writes, streams, or binary data
+
+Short-term manifest/package note:
+
+- the first project manifest slice lives in repo-root `crustacean.toml`
+- it chooses one backend target at a time and carries package metadata separately from Crustacean source
+- `ts` and `js` may generate `package.json` from manifest package mappings
+- `ts` and `js` may also consume manifest metadata for typed `external binding <packageAlias.member>` wrappers
+- other backends may accept the same metadata shape even when they do not yet emit dependency files
+- manifest package aliases still do not imply a full general interop layer across all backends
+
+This is intentionally small, but it gives the language an explicit place to grow future effect and capability rules.
+
 ### 5. Collections Must Have Language-Level Meaning
 
 Crustacean `list` and `map` are language concepts, not just syntax sugar for one target's collection library.

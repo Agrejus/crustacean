@@ -6,10 +6,11 @@ define user as record with
     active as boolean
 end
 
-export define function createUser
-    given id as integer
-    and name as text
-    return user
+function createUser
+    visibility public
+    parameter id as integer
+    parameter name as text
+    returns user
 begin
     return user with
         id = id

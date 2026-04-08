@@ -1,0 +1,40 @@
+module examples.stdlib
+
+function summarize
+    visibility public
+    returns text
+begin
+    let clean as text = call trim with " Ada "
+    let loud as text = call uppercase with clean
+    let quiet as text = call lowercase with loud
+    let pieces as list of text = call split with "Ada,Lovelace", ","
+    let normalized as text = call replaceAll with quiet, "ada", "grace"
+    let hasSuffix as boolean = call endsWith with clean, "a"
+    let values as list of integer = list
+    begin
+        value -1
+        value 2
+        value 4
+    end
+    let positive as list of integer = call filter with values, function
+        parameter value as integer
+        returns boolean
+    begin
+        value > 0
+    end
+    let texts as list of text = call transform with positive, function
+        parameter value as integer
+        returns text
+    begin
+        call toText with value
+    end
+    let finalTexts as list of text = call append with texts, normalized
+    let joined as text = call join with finalTexts, ","
+    let best as integer = call maximum with (call absolute with -4), (call minimum with 3, 5)
+    if hasSuffix then
+        let outputParts as list of text = call append with pieces, joined
+        return call join with outputParts, "|"
+    else
+        return call toText with best
+    end
+end

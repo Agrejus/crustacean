@@ -1,6 +1,7 @@
 use crustacean_ast::{
-    BinaryOp, Block, Decl, Expr, ExprKind, MapEntryExpr, MatchArm, MatchPattern, MatchPatternKind,
-    PrimitiveType, Program, QualifiedName, RecordFieldValue, Stmt, TypeExpr, TypeExprKind, UnaryOp,
+    BinaryOp, Block, CollectionAccessKind, Decl, Expr, ExprKind, MapEntryExpr, MatchArm,
+    MatchPattern, MatchPatternKind, PrimitiveType, Program, QualifiedName, RecordFieldValue, Stmt,
+    TypeExpr, TypeExprKind, UnaryOp,
 };
 
 pub fn format_program(program: &Program) -> String {
@@ -83,26 +84,38 @@ fn format_decl(decl: &Decl) -> Vec<String> {
         )],
         Decl::Function(function) => {
             let mut lines = vec![format!(
-                "{}define function {}{}",
-                if function.exported { "export " } else { "" },
+                "function {}{}",
                 function.name,
                 format_type_params(&function.type_params)
             )];
-            if let Some(first) = function.parameters.first() {
-                lines.push(format!(
-                    "    given {} as {}",
-                    first.name,
-                    format_type(&first.ty)
-                ));
-                for parameter in function.parameters.iter().skip(1) {
-                    lines.push(format!(
-                        "    and {} as {}",
-                        parameter.name,
-                        format_type(&parameter.ty)
-                    ));
-                }
+            lines.push(format!(
+                "    visibility {}",
+                if function.exported { "public" } else { "private" }
+            ));
+            if function.is_pure {
+                lines.push(String::from("    effects pure"));
             }
-            lines.push(format!("    return {}", format_type(&function.return_type)));
+            if function.runs_asynchronously {
+                lines.push(String::from("    runs asynchronously"));
+            }
+            if let Some(binding) = &function.external_binding {
+                lines.push(format!(
+                    "    external binding {}",
+                    format_qualified_name(&binding.path)
+                ));
+            }
+            for parameter in &function.parameters {
+                lines.push(format!(
+                    "    parameter {} as {}",
+                    parameter.name,
+                    format_type(&parameter.ty)
+                ));
+            }
+            lines.push(format!("    returns {}", format_type(&function.return_type)));
+            if function.external_binding.is_some() {
+                lines.push(String::from("end"));
+                return lines;
+            }
             lines.push(String::from("begin"));
             lines.extend(format_block(&function.body, 1));
             lines.push(String::from("end"));
@@ -135,10 +148,39 @@ fn format_stmt(stmt: &Stmt, depth: usize) -> Vec<String> {
             ty.as_ref()
                 .map(|ty| format!(" as {}", format_type(ty)))
                 .unwrap_or_default(),
-            format_expr(value)
+            format_expr_at_depth(value, depth)
         )],
         Stmt::Set { name, value, .. } => {
-            vec![format!("{indent}set {name} = {}", format_expr(value))]
+            vec![format!("{indent}set {name} = {}", format_expr_at_depth(value, depth))]
+        }
+        Stmt::SetCollection {
+            collection,
+            access,
+            index,
+            value,
+            ..
+        } => {
+            let target = match access {
+                CollectionAccessKind::AtIndex => format!(
+                    "value in {} at index {}",
+                    format_expr_at_depth(collection, depth),
+                    format_expr_at_depth(index, depth)
+                ),
+                CollectionAccessKind::ForKey => format!(
+                    "value in {} for key {}",
+                    format_expr_at_depth(collection, depth),
+                    format_expr_at_depth(index, depth)
+                ),
+                CollectionAccessKind::Unknown => format!(
+                    "value in {} at index {}",
+                    format_expr_at_depth(collection, depth),
+                    format_expr_at_depth(index, depth)
+                ),
+            };
+            vec![format!(
+                "{indent}set {target} to {}",
+                format_expr_at_depth(value, depth)
+            )]
         }
         Stmt::If {
             condition,
@@ -146,7 +188,7 @@ fn format_stmt(stmt: &Stmt, depth: usize) -> Vec<String> {
             else_block,
             ..
         } => {
-            let mut lines = vec![format!("{indent}if {} then", format_expr(condition))];
+            let mut lines = vec![format!("{indent}if {} then", format_expr_at_depth(condition, depth))];
             lines.extend(format_block(then_block, depth + 1));
             if let Some(else_block) = else_block {
                 lines.push(format!("{indent}else"));
@@ -156,7 +198,7 @@ fn format_stmt(stmt: &Stmt, depth: usize) -> Vec<String> {
             lines
         }
         Stmt::While { condition, body, .. } => {
-            let mut lines = vec![format!("{indent}while {} do", format_expr(condition))];
+            let mut lines = vec![format!("{indent}while {} do", format_expr_at_depth(condition, depth))];
             lines.extend(format_block(body, depth + 1));
             lines.push(format!("{indent}end"));
             lines
@@ -169,25 +211,25 @@ fn format_stmt(stmt: &Stmt, depth: usize) -> Vec<String> {
         } => {
             let mut lines = vec![format!(
                 "{indent}for each {item_name} in {} do",
-                format_expr(iterable)
+                format_expr_at_depth(iterable, depth)
             )];
             lines.extend(format_block(body, depth + 1));
             lines.push(format!("{indent}end"));
             lines
         }
         Stmt::Return { value, .. } => match value {
-            Some(value) => vec![format!("{indent}return {}", format_expr(value))],
+            Some(value) => vec![format!("{indent}return {}", format_expr_at_depth(value, depth))],
             None => vec![format!("{indent}return")],
         },
         Stmt::Match { subject, arms, .. } => {
-            let mut lines = vec![format!("{indent}match {}", format_expr(subject))];
+            let mut lines = vec![format!("{indent}match {}", format_expr_at_depth(subject, depth))];
             for arm in arms {
                 lines.extend(format_match_arm(arm, depth + 1));
             }
             lines.push(format!("{indent}end"));
             lines
         }
-        Stmt::Expr { expr, .. } => vec![format!("{indent}{}", format_expr(expr))],
+        Stmt::Expr { expr, .. } => vec![format!("{indent}{}", format_expr_at_depth(expr, depth))],
     }
 }
 
@@ -215,6 +257,28 @@ fn format_type(ty: &TypeExpr) -> String {
                 )
             }
         }
+        TypeExprKind::Function {
+            parameters,
+            return_type,
+        } => {
+            if parameters.is_empty() {
+                format!("function returning {}", format_type(return_type))
+            } else {
+                format!(
+                    "function taking {} returning {}",
+                    parameters
+                        .iter()
+                        .map(format_type)
+                        .collect::<Vec<_>>()
+                        .join(" and "),
+                    format_type(return_type)
+                )
+            }
+        }
+        TypeExprKind::Pair(first, second) => {
+            format!("pair of {} and {}", format_type(first), format_type(second))
+        }
+        TypeExprKind::Task(inner) => format!("task of {}", format_type(inner)),
         TypeExprKind::List(item) => format!("list of {}", format_type(item)),
         TypeExprKind::Map(key, value) => {
             format!("map of {} to {}", format_type(key), format_type(value))
@@ -226,40 +290,106 @@ fn format_type(ty: &TypeExpr) -> String {
     }
 }
 
-fn format_expr(expr: &Expr) -> String {
+fn format_expr_at_depth(expr: &Expr, depth: usize) -> String {
     match &expr.kind {
         ExprKind::Integer(value) => value.to_string(),
         ExprKind::Decimal(value) => value.clone(),
         ExprKind::Boolean(value) => value.to_string(),
         ExprKind::Text(value) => format!("{value:?}"),
         ExprKind::Name(name) => name.clone(),
-        ExprKind::List(items) => format!(
-            "[{}]",
-            items.iter().map(format_expr).collect::<Vec<_>>().join(", ")
-        ),
-        ExprKind::Map(entries) => format_map_expr(entries),
-        ExprKind::Call { callee, arguments } => format!(
-            "{}({})",
-            format_expr(callee),
-            arguments.iter().map(format_expr).collect::<Vec<_>>().join(", ")
-        ),
-        ExprKind::Member { base, member } => format!("{}.{}", format_expr(base), member),
-        ExprKind::Index { base, index } => format!("{}[{}]", format_expr(base), format_expr(index)),
+        ExprKind::List(items) => format_list_expr(items, depth),
+        ExprKind::Map(entries) => format_map_expr(entries, depth),
+        ExprKind::Pair { first, second } => format_pair_expr(first, second, depth),
+        ExprKind::Lambda {
+            parameters,
+            return_type,
+            body,
+        } => {
+            let indent = "    ".repeat(depth + 1);
+            let mut out = String::from("function\n");
+            for parameter in parameters {
+                out.push_str(&format!(
+                    "{indent}parameter {} as {}\n",
+                    parameter.name,
+                    format_type(&parameter.ty)
+                ));
+            }
+            out.push_str(&format!(
+                "{indent}returns {}\n",
+                format_type(return_type)
+            ));
+            out.push_str(&format!(
+                "{}begin\n",
+                "    ".repeat(depth)
+            ));
+            out.push_str(&format!(
+                "{indent}{}\n",
+                format_expr_at_depth(body, depth + 1)
+            ));
+            out.push_str(&format!("{}end", "    ".repeat(depth)));
+            out
+        }
+        ExprKind::Call {
+            callee,
+            arguments,
+            asynchronously,
+        } => {
+            let mut out = format!("call {}", format_expr_at_depth(callee, depth));
+            if !arguments.is_empty() {
+                out.push_str(&format!(
+                    " with {}",
+                    arguments
+                        .iter()
+                        .map(|argument| format_expr_at_depth(argument, depth))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if *asynchronously {
+                out.push_str(" asynchronously");
+            }
+            out
+        }
+        ExprKind::Wait { expr } => format!("wait for {}", format_expr_at_depth(expr, depth)),
+        ExprKind::Member { base, member } => {
+            format!("{}.{}", format_expr_at_depth(base, depth), member)
+        }
+        ExprKind::Index {
+            base,
+            index,
+            access,
+        } => match access {
+            CollectionAccessKind::AtIndex => format!(
+                "value in {} at index {}",
+                format_expr_at_depth(base, depth),
+                format_expr_at_depth(index, depth)
+            ),
+            CollectionAccessKind::ForKey => format!(
+                "value in {} for key {}",
+                format_expr_at_depth(base, depth),
+                format_expr_at_depth(index, depth)
+            ),
+            CollectionAccessKind::Unknown => format!(
+                "{}[{}]",
+                format_expr_at_depth(base, depth),
+                format_expr_at_depth(index, depth)
+            ),
+        },
         ExprKind::Unary { op, expr } => match op {
-            UnaryOp::Negate => format!("-{}", format_expr(expr)),
-            UnaryOp::Not => format!("not {}", format_expr(expr)),
+            UnaryOp::Negate => format!("-{}", format_expr_at_depth(expr, depth)),
+            UnaryOp::Not => format!("not {}", format_expr_at_depth(expr, depth)),
         },
         ExprKind::Binary { op, left, right } => format!(
             "({} {} {})",
-            format_expr(left),
+            format_expr_at_depth(left, depth),
             format_binary_op(op),
-            format_expr(right)
+            format_expr_at_depth(right, depth)
         ),
         ExprKind::RecordLiteral {
             type_name,
             type_arguments,
             fields,
-        } => format_record_expr(type_name, type_arguments, fields),
+        } => format_record_expr(type_name, type_arguments, fields, depth),
         ExprKind::EnumValue {
             enum_name,
             type_arguments,
@@ -282,18 +412,23 @@ fn format_expr(expr: &Expr) -> String {
             };
             if let Some(payload) = payload {
                 out.push(' ');
-                out.push_str(&format_expr(payload));
+                out.push_str(&format_expr_at_depth(payload, depth));
             }
             out
         }
-        ExprKind::Some(value) => format!("some {}", format_expr(value)),
+        ExprKind::Some(value) => format!("some {}", format_expr_at_depth(value, depth)),
         ExprKind::None => String::from("none"),
-        ExprKind::Ok(value) => format!("ok {}", format_expr(value)),
-        ExprKind::Error(value) => format!("error {}", format_expr(value)),
+        ExprKind::Ok(value) => format!("ok {}", format_expr_at_depth(value, depth)),
+        ExprKind::Error(value) => format!("error {}", format_expr_at_depth(value, depth)),
     }
 }
 
-fn format_record_expr(type_name: &str, type_arguments: &[TypeExpr], fields: &[RecordFieldValue]) -> String {
+fn format_record_expr(
+    type_name: &str,
+    type_arguments: &[TypeExpr],
+    fields: &[RecordFieldValue],
+    depth: usize,
+) -> String {
     if fields.is_empty() {
         return format!(
             "{}{} with",
@@ -313,6 +448,7 @@ fn format_record_expr(type_name: &str, type_arguments: &[TypeExpr], fields: &[Re
         );
     }
 
+    let indent = "    ".repeat(depth + 1);
     let mut out = format!(
         "{}{} with\n",
         type_name,
@@ -333,28 +469,73 @@ fn format_record_expr(type_name: &str, type_arguments: &[TypeExpr], fields: &[Re
         if index > 0 {
             out.push('\n');
         }
-        out.push_str(&format!("    {} = {}", field.name, format_expr(&field.value)));
+        out.push_str(&format!(
+            "{}{} = {}",
+            indent,
+            field.name,
+            format_expr_at_depth(&field.value, depth + 1)
+        ));
     }
     out
 }
 
-fn format_map_expr(entries: &[MapEntryExpr]) -> String {
-    if entries.is_empty() {
-        return String::from("{}");
-    }
-
-    let mut out = String::from("{\n");
-    for (index, entry) in entries.iter().enumerate() {
-        if index > 0 {
-            out.push_str(",\n");
-        }
+fn format_list_expr(items: &[Expr], depth: usize) -> String {
+    let indent = "    ".repeat(depth);
+    let entry_indent = "    ".repeat(depth + 1);
+    let mut out = String::from("list\n");
+    out.push_str(&format!("{indent}begin"));
+    for item in items {
+        out.push('\n');
         out.push_str(&format!(
-            "    {}: {}",
-            format_expr(&entry.key),
-            format_expr(&entry.value)
+            "{}value {}",
+            entry_indent,
+            format_expr_at_depth(item, depth + 1)
         ));
     }
-    out.push_str("\n}");
+    out.push('\n');
+    out.push_str(&format!("{indent}end"));
+    out
+}
+
+fn format_map_expr(entries: &[MapEntryExpr], depth: usize) -> String {
+    let indent = "    ".repeat(depth);
+    let entry_indent = "    ".repeat(depth + 1);
+    let mut out = String::from("map\n");
+    out.push_str(&format!("{indent}begin"));
+    for (index, entry) in entries.iter().enumerate() {
+        let _ = index;
+        out.push('\n');
+        out.push_str(&format!(
+            "{}key {} value {}",
+            entry_indent,
+            format_expr_at_depth(&entry.key, depth + 1),
+            format_expr_at_depth(&entry.value, depth + 1)
+        ));
+    }
+    out.push('\n');
+    out.push_str(&format!("{indent}end"));
+    out
+}
+
+fn format_pair_expr(first: &Expr, second: &Expr, depth: usize) -> String {
+    let indent = "    ".repeat(depth);
+    let entry_indent = "    ".repeat(depth + 1);
+    let mut out = String::from("pair\n");
+    out.push_str(&format!("{indent}begin"));
+    out.push('\n');
+    out.push_str(&format!(
+        "{}first {}",
+        entry_indent,
+        format_expr_at_depth(first, depth + 1)
+    ));
+    out.push('\n');
+    out.push_str(&format!(
+        "{}second {}",
+        entry_indent,
+        format_expr_at_depth(second, depth + 1)
+    ));
+    out.push('\n');
+    out.push_str(&format!("{indent}end"));
     out
 }
 
@@ -379,6 +560,11 @@ fn format_match_arm(arm: &MatchArm, depth: usize) -> Vec<String> {
 
 fn format_match_pattern(pattern: &MatchPattern) -> String {
     match &pattern.kind {
+        MatchPatternKind::Wildcard => String::from("any"),
+        MatchPatternKind::Integer(value) => value.to_string(),
+        MatchPatternKind::Decimal(value) => value.clone(),
+        MatchPatternKind::Boolean(value) => value.to_string(),
+        MatchPatternKind::Text(value) => format!("{value:?}"),
         MatchPatternKind::Some(binding) => binding
             .as_ref()
             .map(|binding| format!("some {binding}"))
@@ -432,21 +618,32 @@ mod tests {
             r#"
 module examples.collections
 
-export define function lookupScore
-    given name as text
-    return integer
+function lookupScore
+    visibility public
+    runs asynchronously
+    parameter name as text
+    returns integer
 begin
-    let numbers as list of integer = [1, 2, 3]
-    let scores as map of text to integer = {
-        "ada": 10,
-        "grace": 9
-    }
-
-    if name == "numbers" then
-        return numbers[1]
+    let numbers as list of integer = list
+    begin
+        value 1
+        value 2
+        value 3
+    end
+    let scores as map of text to integer = map
+    begin
+        key "ada" value 10
+        key "grace" value 9
     end
 
-    return scores[name]
+    set value in numbers at index 1 to 99
+    set value in scores for key "ada" to 11
+
+    if name == "numbers" then
+        return value in numbers at index 1
+    end
+
+    return value in scores for key name
 end
 "#,
         );
@@ -454,8 +651,14 @@ end
         let parsed = parse_source(&source);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let formatted = format_program(&parsed.program);
-        assert!(formatted.contains("let scores as map of text to integer = {\n    \"ada\": 10,\n    \"grace\": 9\n}"));
-        assert!(formatted.contains("return scores[name]"));
+        assert!(formatted.contains("function lookupScore"));
+        assert!(formatted.contains("visibility public"));
+        assert!(formatted.contains("parameter name as text"));
+        assert!(formatted.contains("let numbers as list of integer = list\n    begin\n        value 1\n        value 2\n        value 3\n    end"));
+        assert!(formatted.contains("let scores as map of text to integer = map\n    begin\n        key \"ada\" value 10\n        key \"grace\" value 9\n    end"));
+        assert!(formatted.contains("set value in numbers at index 1 to 99"));
+        assert!(formatted.contains("set value in scores for key \"ada\" to 11"));
+        assert!(formatted.contains("return value in scores for key name"));
     }
 
     #[test]
@@ -469,13 +672,14 @@ use examples.math as math
 
 define scoreMap as alias of map of text to integer
 
-define function displayScore
-    given scores as scoreMap
-    and name as text
-    return integer
+function displayScore
+    visibility private
+    parameter scores as scoreMap
+    parameter name as text
+    returns integer
 begin
-    let maybeScore = get(scores,name)
-    return valueOr(maybeScore,0)
+    let maybeScore = call get with scores, name
+    return call valueOr with maybeScore, 0
 end
 "#,
         );
@@ -485,8 +689,11 @@ end
         let formatted = format_program(&parsed.program);
         assert!(formatted.contains("use examples.math as math"));
         assert!(formatted.contains("define scoreMap as alias of map of text to integer"));
-        assert!(formatted.contains("let maybeScore = get(scores, name)"));
-        assert!(formatted.contains("return valueOr(maybeScore, 0)"));
+        assert!(formatted.contains("function displayScore"));
+        assert!(formatted.contains("visibility private"));
+        assert!(formatted.contains("parameter scores as scoreMap"));
+        assert!(formatted.contains("let maybeScore = call get with scores, name"));
+        assert!(formatted.contains("return call valueOr with maybeScore, 0"));
     }
 
     #[test]
@@ -498,11 +705,12 @@ module examples.v0_3
 
 use app.math exposing add,subtract
 
-define function first of T
-    given items as list of T
-    return optional T
+function first of T
+    visibility private
+    parameter items as list of T
+    returns optional T
 begin
-    return get(items,0)
+    return call get with items, 0
 end
 
 define authResult as enum with
@@ -511,9 +719,10 @@ define authResult as enum with
     lockedOut text
 end
 
-define function authCode
-    given auth as authResult
-    return integer
+function authCode
+    visibility private
+    parameter auth as authResult
+    returns integer
 begin
     match auth
         when success userId then
@@ -531,8 +740,212 @@ end
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let formatted = format_program(&parsed.program);
         assert!(formatted.contains("use app.math exposing add, subtract"));
-        assert!(formatted.contains("define function first of T"));
+        assert!(formatted.contains("function first of T"));
+        assert!(formatted.contains("visibility private"));
+        assert!(formatted.contains("parameter items as list of T"));
+        assert!(formatted.contains("returns optional T"));
         assert!(formatted.contains("when success userId then"));
-        assert!(formatted.contains("return get(items, 0)"));
+        assert!(formatted.contains("return call get with items, 0"));
+    }
+
+    #[test]
+    fn formats_async_controlled_english_surface() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.async.lookup
+
+function fetchScore
+    visibility public
+    runs asynchronously
+    parameter name as text
+    returns integer
+begin
+    return 10
+end
+
+function lookupScore
+    visibility public
+    parameter name as text
+    returns integer
+begin
+    let pendingScore as task of integer = call fetchScore with name asynchronously
+    let score as integer = wait for pendingScore
+    return score
+end
+"#,
+        );
+
+        let parsed = parse_source(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let formatted = format_program(&parsed.program);
+        assert!(formatted.contains("runs asynchronously"));
+        assert!(formatted.contains("function lookupScore"));
+        assert!(formatted.contains("let pendingScore as task of integer = call fetchScore with name asynchronously"));
+        assert!(formatted.contains("let score as integer = wait for pendingScore"));
+    }
+
+    #[test]
+    fn formats_pure_function_clause() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.pure
+
+function normalize
+    visibility public
+    effects pure
+    parameter name as text
+    returns text
+begin
+    return call trim with name
+end
+"#,
+        );
+
+        let parsed = parse_source(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let formatted = format_program(&parsed.program);
+        assert!(formatted.contains("effects pure"));
+        assert!(formatted.contains("return call trim with name"));
+    }
+
+    #[test]
+    fn formats_function_types_canonically() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.function_values
+
+export define reducer as alias of function taking integer and integer returning integer
+
+function apply
+    visibility public
+    parameter op as function taking integer and integer returning integer
+    returns integer
+begin
+    return call op with 1, 2
+end
+"#,
+        );
+
+        let parsed = parse_source(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let formatted = format_program(&parsed.program);
+        assert!(formatted.contains("define reducer as alias of function taking integer and integer returning integer"));
+        assert!(formatted.contains("parameter op as function taking integer and integer returning integer"));
+    }
+
+    #[test]
+    fn formats_lambda_surface_canonically() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.lambda_values
+
+function makeAdder
+    visibility public
+    parameter amount as integer
+    returns function taking integer returning integer
+begin
+    return function
+        parameter value as integer
+        returns integer
+    begin
+        value + amount
+    end
+end
+"#,
+        );
+
+        let parsed = parse_source(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let formatted = format_program(&parsed.program);
+        assert!(formatted.contains("returns function taking integer returning integer"));
+        assert!(formatted.contains("return function"));
+        assert!(formatted.contains("parameter value as integer"));
+    }
+
+    #[test]
+    fn formats_literal_and_wildcard_match_patterns() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.match_literals
+
+function classify
+    visibility public
+    parameter flag as boolean
+    returns text
+begin
+    match flag
+        when true then
+            return "yes"
+        when any then
+            return "no"
+    end
+end
+"#,
+        );
+
+        let parsed = parse_source(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let formatted = format_program(&parsed.program);
+        assert!(formatted.contains("when true then"));
+        assert!(formatted.contains("when any then"));
+    }
+
+    #[test]
+    fn formats_pair_surface_canonically() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.pairs
+
+function buildPair
+    visibility public
+    returns pair of integer and text
+begin
+    return pair
+    begin
+        first 1
+        second "ada"
+    end
+end
+"#,
+        );
+
+        let parsed = parse_source(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let formatted = format_program(&parsed.program);
+        assert!(formatted.contains("returns pair of integer and text"));
+        assert!(formatted.contains("return pair"));
+        assert!(formatted.contains("first 1"));
+        assert!(formatted.contains("second \"ada\""));
+    }
+
+    #[test]
+    fn formats_external_binding_function_canonically() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.external_lodash
+
+function chunkText
+    visibility public
+    external binding lodash.chunk
+    parameter items as list of text
+    parameter size as integer
+    returns list of list of text
+end
+"#,
+        );
+
+        let parsed = parse_source(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let formatted = format_program(&parsed.program);
+        assert!(formatted.contains("external binding lodash.chunk"));
+        assert!(!formatted.contains("begin"));
+        assert!(formatted.contains("returns list of list of text\nend"));
     }
 }

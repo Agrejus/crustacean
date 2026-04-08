@@ -41,7 +41,8 @@ Examples:
 ```text
 module billing.core
 define invoice as record with
-define function totalAmount
+function totalAmount
+    visibility private
 let itemCount as integer = 3
 ```
 
@@ -133,8 +134,11 @@ record
 enum
 with
 function
-given
-and
+visibility
+public
+private
+parameter
+returns
 return
 begin
 end
@@ -166,6 +170,9 @@ error
 note
 ```
 
+Legacy compatibility note:
+- older parser forms such as `export define function`, `given`, and `and` may still be accepted temporarily, but they are deprecated and are not part of the canonical style
+
 4. Program structure
 
 A source file consists of:
@@ -187,9 +194,10 @@ define person as record with
     age as integer
 end
 
-export define function isAdult
-    given value as person
-    return boolean
+function isAdult
+    visibility public
+    parameter value as person
+    returns boolean
 begin
     return value.age >= 18
 end
@@ -373,10 +381,11 @@ Constructors:
 Example:
 
 ```text
-define function divide
-    given a as decimal
-    and b as decimal
-    return result of decimal or text
+function divide
+    visibility private
+    parameter a as decimal
+    parameter b as decimal
+    returns result of decimal or text
 begin
     if b == 0.0 then
         return error "division by zero"
@@ -462,10 +471,12 @@ Rules:
 7.5 Function declarations
 
 ```text
-define function add
-    given left as integer
-    and right as integer
-    return integer
+function add
+    visibility private
+    effects pure
+    parameter left as integer
+    parameter right as integer
+    returns integer
 begin
     return left + right
 end
@@ -474,10 +485,11 @@ end
 Exported function:
 
 ```text
-export define function add
-    given left as integer
-    and right as integer
-    return integer
+function add
+    visibility public
+    parameter left as integer
+    parameter right as integer
+    returns integer
 begin
     return left + right
 end
@@ -489,6 +501,9 @@ Rules:
 - return type is required
 - function body must type-check
 - all code paths must return a value unless return type is `nothing`
+- `effects pure` is optional
+- functions marked `effects pure` may not use direct indexing or call functions that are not also declared `effects pure`
+- functions marked `effects pure` may not also use `runs asynchronously`
 
 8. Statements
 
@@ -644,12 +659,21 @@ Only valid for record values.
 9.5 Indexing
 
 ```text
-items[0]
-scores["alice"]
+value in items at index 0
+value in scores for key "alice"
 ```
 
 List indexing requires integer index.
 Map indexing requires key type.
+
+Preferred controlled-English forms:
+
+- `value in <collection> at index <index-expression>`
+- `value in <collection> for key <key-expression>`
+- `set value in <collection> at index <index-expression> to <value-expression>`
+- `set value in <collection> for key <key-expression> to <value-expression>`
+
+Legacy symbolic indexing may still be accepted temporarily, but it is not the preferred documentation style.
 
 `v0.2` defines indexing as checked access:
 
@@ -685,9 +709,23 @@ All fields are required in v0.1 and must appear exactly once.
 9.7 List construction
 
 ```text
-[1, 2, 3]
-["a", "b", "c"]
-[]
+list
+begin
+    value 1
+    value 2
+    value 3
+end
+
+list
+begin
+    value "a"
+    value "b"
+    value "c"
+end
+
+list
+begin
+end
 ```
 
 Empty list literals require contextual typing.
@@ -695,10 +733,15 @@ Empty list literals require contextual typing.
 9.8 Map construction
 
 ```text
-{
-    "a": 1,
-    "b": 2
-}
+map
+begin
+    key "a" value 1
+    key "b" value 2
+end
+
+map
+begin
+end
 ```
 
 Empty map literals require contextual typing.
@@ -729,6 +772,24 @@ Required built-ins:
 - `contains(list, item)` returns boolean
 - `contains(map, key)` returns boolean
 - `toText(value)` for primitive values
+- `startsWith(text, prefix)` returns boolean
+- `endsWith(text, suffix)` returns boolean
+- `trim(text)` returns text
+- `uppercase(text)` returns text
+- `lowercase(text)` returns text
+- `split(text, separator)` returns `list of text`
+- `replaceAll(text, from, to)` returns text
+- `join(list of text, separator)` returns text
+- `absolute(number)` returns a number of the same kind
+- `minimum(left, right)` returns the smaller numeric value
+- `maximum(left, right)` returns the larger numeric value
+- `transform(list, function)` returns a new list
+- `filter(list, function)` returns a new list of matching values
+- `currentUnixSeconds()` returns integer
+- `currentUnixMilliseconds()` returns integer
+- `toJson(value)` returns `text` for JSON-compatible values
+- `sendHttp(httpClient, httpRequest)` returns `result of httpResponse or text`
+- `readTextFile(fileSystem, path)` returns `result of text or text`
 - `get(list, index)` returns `optional T`
 - `get(map, key)` returns `optional V`
 - `isSome(optionalValue)` returns boolean
@@ -738,6 +799,42 @@ Required built-ins:
 - `isError(resultValue)` returns boolean
 
 These can be implemented as compiler intrinsics or standard library functions.
+
+For `toJson`, the initial portable subset is:
+
+- `integer`
+- `decimal`
+- `boolean`
+- `text`
+- `list of T` where `T` is also JSON-compatible
+- `map of text to V` where `V` is also JSON-compatible
+
+The encoded text must use lexicographically sorted object keys for portable stability across backends.
+
+The initial HTTP capability slice provides these standard types:
+
+- `httpClient` with field `baseUrl as text`
+- `httpRequest` with fields `method as text`, `path as text`, `headers as map of text to text`, and `body as text`
+- `httpResponse` with fields `status as integer`, `headers as map of text to text`, and `body as text`
+
+Current `sendHttp` rules:
+
+- the client value is explicit; there is no ambient global HTTP capability
+- `sendHttp(client, request)` uses `client.baseUrl + request.path` as the target URL
+- backends that cannot preserve the intended behavior must reject with a clear capability error
+- the initial easy-tier support is intentionally small and body content is modeled as `text`
+
+The initial file capability slice provides this standard type:
+
+- `fileSystem` with field `basePath as text`
+
+Current `readTextFile` rules:
+
+- the file capability is explicit; there is no ambient global file access
+- `readTextFile(fileSystem, path)` resolves the target file from `fileSystem.basePath` plus the provided relative path
+- success returns `ok <text contents>`
+- failure returns `error <text message>`
+- the initial portable slice is intentionally text-only
 
 11. Semantic rules
 
@@ -778,11 +875,29 @@ Function overloading is not supported in v0.1.
 
 Not supported in v0.1.
 
-11.7 Exceptions
+11.7 Effects and runtime failure
+
+Crustacean does not yet have a full effect system, but the current portable core defines one explicit effect boundary:
+
+- `effects pure`
+
+Current meaning:
+
+- a pure function must not rely on portable runtime-failure behavior
+- direct indexing is not allowed inside pure functions; use `get(...)` and explicit `optional` handling instead
+- pure functions may only call other functions declared `effects pure`
+- pure functions may not observe ambient runtime state such as `currentUnixSeconds()` or `currentUnixMilliseconds()`
+- pure functions may not call `sendHttp(...)`
+- pure functions may not call `readTextFile(...)`
+- pure functions may not be marked `runs asynchronously`
+
+This provides a minimal value-level error story today while leaving room for richer capability-based effects later.
+
+11.8 Exceptions
 
 Not supported in v0.1.
 
-11.8 Classes and inheritance
+11.9 Classes and inheritance
 
 Not supported in v0.1.
 
@@ -824,15 +939,21 @@ enumDecl           = "define" , identifier , "as" , "enum" , "with" ,
 
 enumValueDecl      = identifier ;
 
-functionDecl       = ["export"] , "define" , "function" , identifier ,
-                     parameterSection ,
-                     "return" , typeRef ,
+functionDecl       = "function" , identifier ,
+                     visibilityClause ,
+                     [effectClause] ,
+                     [asyncClause] ,
+                     {parameterClause} ,
+                     returnsClause ,
                      "begin" ,
                      {statement} ,
                      "end" ;
 
-parameterSection   = "given" , parameterDecl , {"and" , parameterDecl} ;
-parameterDecl      = identifier , "as" , typeRef ;
+visibilityClause   = "visibility" , ("public" | "private") ;
+effectClause       = "effects" , "pure" ;
+asyncClause        = "runs" , "asynchronously" ;
+parameterClause    = "parameter" , identifier , "as" , typeRef ;
+returnsClause      = "returns" , typeRef ;
 
 typeRef            = "integer"
                    | "decimal"
@@ -840,6 +961,9 @@ typeRef            = "integer"
                    | "text"
                    | "nothing"
                    | identifier
+                   | "function" , ["taking" , typeRef , {"and" , typeRef}] , "returning" , typeRef
+                   | "pair" , "of" , typeRef , "and" , typeRef
+                   | "task" , "of" , typeRef
                    | "list" , "of" , typeRef
                    | "map" , "of" , typeRef , "to" , typeRef
                    | "optional" , typeRef
@@ -851,6 +975,7 @@ statement          = letStmt
                    | ifStmt
                    | whileStmt
                    | forEachStmt
+                   | matchStmt
                    | returnStmt
                    | exprStmt ;
 
@@ -858,7 +983,9 @@ letStmt            = "let" , ["mutable"] , identifier ,
                      ( ("as" , typeRef , "=" , expression)
                      | ("=" , expression) ) ;
 
-setStmt            = "set" , identifier , "=" , expression ;
+setStmt            = "set" , identifier , "=" , expression
+                   | "set" , "value" , "in" , expression , "at" , "index" , expression , "to" , expression
+                   | "set" , "value" , "in" , expression , "for" , "key" , expression , "to" , expression ;
 
 ifStmt             = "if" , expression , "then" ,
                      {statement} ,
@@ -875,6 +1002,25 @@ forEachStmt        = "for" , "each" , identifier , "in" , expression , "do" ,
 
 returnStmt         = "return" , [expression] ;
 
+matchStmt          = "match" , expression ,
+                     { matchArm } ,
+                     "end" ;
+
+matchArm           = "when" , matchPattern , "then" ,
+                     { statement } ;
+
+matchPattern       = "any"
+                   | integerLiteral
+                   | decimalLiteral
+                   | stringLiteral
+                   | "true"
+                   | "false"
+                   | "some" , [identifier]
+                   | "none"
+                   | "ok" , [identifier]
+                   | "error" , [identifier]
+                   | identifier , [identifier] ;
+
 exprStmt           = expression ;
 
 expression         = logicalOr ;
@@ -885,11 +1031,15 @@ equality           = comparison , {("==" | "!=") , comparison} ;
 comparison         = additive , {("<" | "<=" | ">" | ">=") , additive} ;
 additive           = multiplicative , {("+" | "-") , multiplicative} ;
 multiplicative     = unary , {("*" | "/") , unary} ;
-unary              = [ "not" | "-" ] , postfix ;
+unary              = ("wait" , "for" , unary)
+                   | ("call" , callTarget , ["with" , argumentList] , ["asynchronously"])
+                   | (("not" | "-") , unary)
+                   | postfix ;
 postfix            = primary ,
                      { callSuffix | memberSuffix | indexSuffix } ;
 
-callSuffix         = "(" , [argumentList] , ")" ;
+callSuffix         = "(" , [argumentList] , ")" | "with" , argumentList ;
+callTarget         = primary , { memberSuffix } ;
 memberSuffix       = "." , identifier ;
 indexSuffix        = "[" , expression , "]" ;
 
@@ -898,11 +1048,28 @@ argumentList       = expression , { "," , expression } ;
 primary            = literal
                    | identifier
                    | "(" , expression , ")"
+                   | lambdaExpr
+                   | pairLiteral
                    | listLiteral
                    | mapLiteral
+                   | collectionAccess
                    | recordLiteral
                    | optionalExpr
                    | resultExpr ;
+
+lambdaExpr         = "function" ,
+                     { "parameter" , identifier , "as" , typeRef } ,
+                     "returns" , typeRef ,
+                     "begin" , expression , "end" ;
+
+pairLiteral        = "pair" ,
+                     "begin" ,
+                     "first" , expression ,
+                     "second" , expression ,
+                     "end" ;
+
+collectionAccess   = "value" , "in" , expression , "at" , "index" , expression
+                   | "value" , "in" , expression , "for" , "key" , expression ;
 
 literal            = integerLiteral
                    | decimalLiteral
@@ -996,9 +1163,10 @@ For type safety, TypeScript is a better target than raw JavaScript.
 ```text
 module examples.hello
 
-export define function greeting
-    given name as text
-    return text
+function greeting
+    visibility public
+    parameter name as text
+    returns text
 begin
     return "Hello, " + name
 end
@@ -1009,10 +1177,11 @@ end
 ```text
 module examples.math
 
-export define function add
-    given left as integer
-    and right as integer
-    return integer
+function add
+    visibility public
+    parameter left as integer
+    parameter right as integer
+    returns integer
 begin
     return left + right
 end
@@ -1023,9 +1192,10 @@ end
 ```text
 module examples.math
 
-export define function absoluteValue
-    given value as integer
-    return integer
+function absoluteValue
+    visibility public
+    parameter value as integer
+    returns integer
 begin
     if value < 0 then
         return -value
@@ -1046,9 +1216,10 @@ define person as record with
     age as integer
 end
 
-export define function fullName
-    given value as person
-    return text
+function fullName
+    visibility public
+    parameter value as person
+    returns text
 begin
     return value.firstName + " " + value.lastName
 end
@@ -1065,9 +1236,10 @@ define orderStatus as enum with
     cancelled
 end
 
-export define function isFinal
-    given status as orderStatus
-    return boolean
+function isFinal
+    visibility public
+    parameter status as orderStatus
+    returns boolean
 begin
     return status == paid or status == cancelled
 end
@@ -1078,9 +1250,10 @@ end
 ```text
 module examples.lists
 
-export define function sumList
-    given items as list of integer
-    return integer
+function sumList
+    visibility public
+    parameter items as list of integer
+    returns integer
 begin
     let mutable total as integer = 0
 
@@ -1097,9 +1270,10 @@ end
 ```text
 module examples.loops
 
-export define function countUpTo
-    given limit as integer
-    return integer
+function countUpTo
+    visibility public
+    parameter limit as integer
+    returns integer
 begin
     let mutable count as integer = 0
 
@@ -1116,9 +1290,10 @@ end
 ```text
 module examples.option
 
-export define function firstCharacter
-    given value as text
-    return optional text
+function firstCharacter
+    visibility public
+    parameter value as text
+    returns optional text
 begin
     if length(value) == 0 then
         return none
@@ -1136,10 +1311,11 @@ For strict portability, string indexing may eventually become a library function
 ```text
 module examples.result
 
-export define function safeDivide
-    given left as decimal
-    and right as decimal
-    return result of decimal or text
+function safeDivide
+    visibility public
+    parameter left as decimal
+    parameter right as decimal
+    returns result of decimal or text
 begin
     if right == 0.0 then
         return error "division by zero"
@@ -1160,10 +1336,11 @@ define user as record with
     active as boolean
 end
 
-export define function createUser
-    given id as integer
-    and name as text
-    return user
+function createUser
+    visibility public
+    parameter id as integer
+    parameter name as text
+    returns user
 begin
     return user with
         id = id
@@ -1242,7 +1419,6 @@ These are intentionally excluded:
 - inheritance
 - interfaces
 - exceptions
-- async
 - concurrency
 - macros
 - overloads
@@ -1274,8 +1450,9 @@ The design goal for `v0.3` is reusable abstractions plus algebraic data handling
 Do not add methods unless they remain clearly better than free functions after generics and `match` exist.
 
 v0.4:
-- traits/interfaces
-- constrained generics
+- async functions with `runs asynchronously`
+- explicit task flow with `task of`, `call ... asynchronously`, and `wait for`
+- controlled-English call syntax with `call ... with`
 - effect/error improvements
 - optional reconsideration of methods if they improve readability and portability
 
@@ -1285,7 +1462,9 @@ If you want LLMs to write Crustacean reliably, define a generation contract like
 
 - always include `module`
 - use exactly one declaration form per concept
-- every function must use `given`, `return`, `begin`, `end`
+- every function must use `function`, `visibility`, `parameter`, `returns`, `begin`, `end`
+- use `runs asynchronously`, `call ... asynchronously`, and `wait for` when async behavior is needed
+- prefer `call <function-name> with <argument-expression>` for canonical call syntax
 - keep types explicit at boundaries
 - use inferred `let` only when the initializer type is obvious
 - every branch must return explicitly when needed
@@ -1316,16 +1495,18 @@ define user as record with
     isAdmin as boolean
 end
 
-export define function canAccessAdminPanel
-    given actor as user
-    return boolean
+function canAccessAdminPanel
+    visibility public
+    parameter actor as user
+    returns boolean
 begin
     return actor.isAdmin
 end
 
-export define function displayName
-    given actor as user
-    return text
+function displayName
+    visibility public
+    parameter actor as user
+    returns text
 begin
     return actor.email
 end

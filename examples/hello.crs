@@ -1,8 +1,9 @@
 module examples.hello
 
-export define function greet
-    given name as text
-    return text
+function greet
+    visibility public
+    parameter name as text
+    returns text
 begin
     return "Hello, " + name
 end

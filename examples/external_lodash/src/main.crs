@@ -1,0 +1,18 @@
+module examples.external_lodash
+
+function chunkText
+    visibility public
+    external binding lodash.chunk
+    parameter items as list of text
+    parameter size as integer
+    returns list of list of text
+end
+
+function firstChunk
+    visibility public
+    parameter items as list of text
+    returns list of text
+begin
+    let chunks as list of list of text = call chunkText with items, 2
+    return value in chunks at index 0
+end

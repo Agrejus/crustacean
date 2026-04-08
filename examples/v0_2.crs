@@ -2,11 +2,12 @@ module examples.v0_2
 
 define scoreMap as alias of map of text to integer
 
-define function displayScore
-    given scores as scoreMap
-    and name as text
-    return integer
+function displayScore
+    visibility private
+    parameter scores as scoreMap
+    parameter name as text
+    returns integer
 begin
-    let maybeScore = get(scores, name)
-    return valueOr(maybeScore, 0)
+    let maybeScore = call get with scores, name
+    return call valueOr with maybeScore, 0
 end

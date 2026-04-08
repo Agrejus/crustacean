@@ -1,0 +1,33 @@
+module examples.json
+
+function serializeScores
+    visibility public
+    returns text
+begin
+    let payload as map of text to list of integer = map
+    begin
+        key "bob" value list
+        begin
+            value 3
+            value 4
+        end
+        key "ada" value list
+        begin
+            value 1
+            value 2
+        end
+    end
+    return call toJson with payload
+end
+
+function serializeFlags
+    visibility public
+    returns text
+begin
+    let flags as list of boolean = list
+    begin
+        value true
+        value false
+    end
+    return call toJson with flags
+end

@@ -1,0 +1,37 @@
+module examples.async.lookup
+
+function fetchScore
+    visibility public
+    runs asynchronously
+    parameter name as text
+    returns integer
+begin
+    if name == "ada" then
+        return 10
+    end
+
+    return 0
+end
+
+function lookupScore
+    visibility public
+    runs asynchronously
+    parameter name as text
+    returns integer
+begin
+    let pendingScore as task of integer = call fetchScore with name asynchronously
+    let score as integer = wait for pendingScore
+    return score
+end
+
+function totalKnownScore
+    visibility public
+    runs asynchronously
+    returns integer
+begin
+    let adaTask as task of integer = call fetchScore with "ada" asynchronously
+    let graceTask as task of integer = call fetchScore with "grace" asynchronously
+    let adaScore as integer = wait for adaTask
+    let graceScore as integer = wait for graceTask
+    return adaScore + graceScore
+end

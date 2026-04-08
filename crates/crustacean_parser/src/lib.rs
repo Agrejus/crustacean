@@ -1,8 +1,8 @@
 use crustacean_ast::{
-    BinaryOp, Block, Decl, EnumDecl, EnumVariantDecl, Expr, ExprKind, FieldDecl, FunctionDecl,
-    MapEntryExpr, MatchArm, MatchPattern, MatchPatternKind, ParamDecl, PrimitiveType, Program,
-    QualifiedName, RecordDecl, RecordFieldValue, Stmt, TypeAliasDecl, TypeExpr, TypeExprKind,
-    UnaryOp, UseDecl,
+    BinaryOp, Block, CollectionAccessKind, Decl, EnumDecl, EnumVariantDecl, Expr, ExprKind,
+    ExternalBindingDecl, FieldDecl, FunctionDecl, MapEntryExpr, MatchArm, MatchPattern,
+    MatchPatternKind, ParamDecl, PrimitiveType, Program, QualifiedName, RecordDecl,
+    RecordFieldValue, Stmt, TypeAliasDecl, TypeExpr, TypeExprKind, UnaryOp, UseDecl,
 };
 use crustacean_diag::Diagnostic;
 use crustacean_lexer::{lex, Token, TokenKind};
@@ -109,16 +109,32 @@ impl Parser {
     }
 
     fn parse_declaration(&mut self) -> Option<Decl> {
-        let exported = self.match_word("export");
+        if self.match_word("function") {
+            let function_span = self.previous_span();
+            return self.parse_canonical_function(function_span).map(Decl::Function);
+        }
+
+        let export_span = if self.match_word("export") {
+            Some(self.previous_span())
+        } else {
+            None
+        };
         if !self.match_word("define") {
-            if exported {
+            if export_span.is_some() {
                 self.push_current("expected `define` after `export`");
             }
             return None;
         }
+        let define_span = self.previous_span();
 
         if self.match_word("function") {
-            return self.parse_function(exported).map(Decl::Function);
+            let function_span = self.previous_span();
+            let legacy_span = span_from_to(export_span.unwrap_or(define_span), function_span);
+            self.push_span(
+                "deprecated function declaration syntax; use `function <name>` with `visibility`, `parameter`, and `returns` lines",
+                legacy_span,
+            );
+            return self.parse_legacy_function(export_span.is_some()).map(Decl::Function);
         }
 
         let (name, name_span) = self.expect_identifier_with_span()?;
@@ -127,19 +143,19 @@ impl Parser {
 
         if self.match_word("record") {
             return self
-                .parse_record(exported, name, name_span, type_params)
+                .parse_record(export_span.is_some(), name, name_span, type_params)
                 .map(Decl::Record);
         }
 
         if self.match_word("enum") {
             return self
-                .parse_enum(exported, name, name_span, type_params)
+                .parse_enum(export_span.is_some(), name, name_span, type_params)
                 .map(Decl::Enum);
         }
 
         if self.match_word("alias") {
             return self
-                .parse_alias(exported, name, name_span, type_params)
+                .parse_alias(export_span.is_some(), name, name_span, type_params)
                 .map(Decl::Alias);
         }
 
@@ -257,15 +273,154 @@ impl Parser {
         })
     }
 
-    fn parse_function(&mut self, exported: bool) -> Option<FunctionDecl> {
+    fn parse_canonical_function(&mut self, function_span: SourceSpan) -> Option<FunctionDecl> {
+        let (name, name_span) = self.expect_identifier_with_span()?;
+        let type_params = self.parse_decl_type_params()?;
+        let line = name_span.start.line;
+        let mut exported = false;
+        let mut is_pure = false;
+        let mut runs_asynchronously = false;
+        let mut external_binding = None;
+        let mut saw_visibility = false;
+        let mut parameters = Vec::new();
+        let mut return_type = None;
+        self.skip_separators();
+
+        while !self.is_eof() && !self.check_word("begin") && !self.check_word("end") {
+            if self.match_word("visibility") {
+                if saw_visibility {
+                    self.push_span(
+                        "duplicate `visibility` clause in function declaration",
+                        self.previous_span(),
+                    );
+                }
+                saw_visibility = true;
+                if self.match_word("public") {
+                    exported = true;
+                } else if self.match_word("private") {
+                    exported = false;
+                } else {
+                    self.push_current("expected `public` or `private` after `visibility`");
+                }
+            } else if self.match_word("runs") {
+                self.expect_word("asynchronously");
+                runs_asynchronously = true;
+            } else if self.match_word("effects") {
+                if self.match_word("pure") {
+                    is_pure = true;
+                } else {
+                    self.push_current("expected `pure` after `effects`");
+                }
+            } else if self.match_word("external") {
+                self.expect_word("binding");
+                if external_binding.is_some() {
+                    self.push_span(
+                        "duplicate `external binding` clause in function declaration",
+                        self.previous_span(),
+                    );
+                }
+                if let Some((path, path_span)) = self.parse_qualified_name_with_span() {
+                    external_binding = Some(ExternalBindingDecl {
+                        line: path_span.start.line,
+                        span: path_span,
+                        path,
+                    });
+                }
+            } else if self.match_word("parameter") {
+                parameters.push(self.parse_parameter_decl()?);
+            } else if self.match_word("returns") {
+                if return_type.is_some() {
+                    self.push_span(
+                        "duplicate `returns` clause in function declaration",
+                        self.previous_span(),
+                    );
+                }
+                return_type = Some(self.parse_type()?);
+            } else {
+                self.push_current(
+                    "expected `visibility`, `effects pure`, `runs asynchronously`, `external binding`, `parameter`, `returns`, `begin`, or `end` in function declaration",
+                );
+                self.bump();
+            }
+
+            if !self.check_word("begin") && !self.check_word("end") {
+                self.skip_required_separator("function declaration clauses must be separated");
+            }
+        }
+
+        if !saw_visibility {
+            self.push_span(
+                "function declaration should include `visibility public` or `visibility private`",
+                function_span,
+            );
+        }
+
+        let return_type = return_type.unwrap_or_else(|| {
+            self.push_span(
+                "function declaration must include a `returns <type>` clause",
+                function_span,
+            );
+            self.make_type_expr(
+                name_span.start.line,
+                name_span,
+                TypeExprKind::Primitive(PrimitiveType::Nothing),
+            )
+        });
+
+        let body = if external_binding.is_some() {
+            if is_pure {
+                self.push_span(
+                    "external functions may not declare `effects pure` in the first interop slice",
+                    function_span,
+                );
+            }
+            if runs_asynchronously {
+                self.push_span(
+                    "external functions may not declare `runs asynchronously` in the first interop slice",
+                    function_span,
+                );
+            }
+            Block {
+                statements: Vec::new(),
+            }
+        } else {
+            self.expect_word("begin");
+            self.parse_block_until(&["end"])?
+        };
+        self.expect_word("end");
+
+        Some(FunctionDecl {
+            line,
+            span: span_from_to(name_span, self.previous_span()),
+            name,
+            exported,
+            is_pure,
+            runs_asynchronously,
+            external_binding,
+            type_params,
+            parameters,
+            return_type,
+            body,
+        })
+    }
+
+    fn parse_legacy_function(&mut self, exported: bool) -> Option<FunctionDecl> {
         let (name, name_span) = self.expect_identifier_with_span()?;
         let type_params = self.parse_decl_type_params()?;
         let line = name_span.start.line;
         self.skip_separators();
         self.expect_word("given");
-        let parameters = self.parse_parameters()?;
+        self.push_span(
+            "deprecated parameter declaration syntax; use one `parameter <name> as <type>` line per parameter",
+            self.previous_span(),
+        );
+        let parameters = self.parse_legacy_parameters()?;
         self.skip_separators();
         self.expect_word("return");
+        self.push_span(
+            "deprecated declaration-time `return`; use `returns <type>` in function declarations",
+            self.previous_span(),
+        );
         let return_type = self.parse_type()?;
         self.skip_separators();
         self.expect_word("begin");
@@ -277,6 +432,9 @@ impl Parser {
             span: span_from_to(name_span, self.previous_span()),
             name,
             exported,
+            is_pure: false,
+            runs_asynchronously: false,
+            external_binding: None,
             type_params,
             parameters,
             return_type,
@@ -284,26 +442,34 @@ impl Parser {
         })
     }
 
-    fn parse_parameters(&mut self) -> Option<Vec<ParamDecl>> {
+    fn parse_parameter_decl(&mut self) -> Option<ParamDecl> {
+        let (name, name_span) = self.expect_identifier_with_span()?;
+        let line = name_span.start.line;
+        self.expect_word("as");
+        let ty = self.parse_type()?;
+        Some(ParamDecl {
+            line,
+            span: span_from_to(name_span, ty.span),
+            name,
+            ty,
+        })
+    }
+
+    fn parse_legacy_parameters(&mut self) -> Option<Vec<ParamDecl>> {
         let mut parameters = Vec::new();
 
         loop {
             self.skip_separators();
-            let (name, name_span) = self.expect_identifier_with_span()?;
-            let line = name_span.start.line;
-            self.expect_word("as");
-            let ty = self.parse_type()?;
-            parameters.push(ParamDecl {
-                line,
-                span: span_from_to(name_span, ty.span),
-                name,
-                ty,
-            });
+            parameters.push(self.parse_parameter_decl()?);
             self.skip_separators();
 
             if !self.match_word("and") {
                 break;
             }
+            self.push_span(
+                "deprecated parameter continuation syntax; repeat full `parameter <name> as <type>` lines instead of using `and`",
+                self.previous_span(),
+            );
         }
 
         Some(parameters)
@@ -342,6 +508,58 @@ impl Parser {
     fn parse_match_pattern(&mut self) -> Option<MatchPattern> {
         let line = self.current_span().start.line;
         let start = self.current_span();
+
+        if self.match_word("any") {
+            return Some(MatchPattern {
+                line,
+                span: start,
+                kind: MatchPatternKind::Wildcard,
+            });
+        }
+
+        if self.match_word("true") {
+            return Some(MatchPattern {
+                line,
+                span: start,
+                kind: MatchPatternKind::Boolean(true),
+            });
+        }
+
+        if self.match_word("false") {
+            return Some(MatchPattern {
+                line,
+                span: start,
+                kind: MatchPatternKind::Boolean(false),
+            });
+        }
+
+        match self.current_kind().clone() {
+            TokenKind::Integer(value) => {
+                self.bump();
+                return Some(MatchPattern {
+                    line,
+                    span: self.previous_span(),
+                    kind: MatchPatternKind::Integer(value.parse().unwrap_or_default()),
+                });
+            }
+            TokenKind::Decimal(value) => {
+                self.bump();
+                return Some(MatchPattern {
+                    line,
+                    span: self.previous_span(),
+                    kind: MatchPatternKind::Decimal(value),
+                });
+            }
+            TokenKind::Text(value) => {
+                self.bump();
+                return Some(MatchPattern {
+                    line,
+                    span: self.previous_span(),
+                    kind: MatchPatternKind::Text(value),
+                });
+            }
+            _ => {}
+        }
 
         if self.match_word("some") {
             let binding = if self.check_word("then") {
@@ -445,6 +663,14 @@ impl Parser {
         if self.match_word("set") {
             let set_span = self.previous_span();
             let line = set_span.start.line;
+            if self.check_word("value")
+                && (self.check_word_at(1, "in")
+                    || self.check_word_at(1, "at")
+                    || self.check_word_at(1, "for"))
+            {
+                self.bump();
+                return self.parse_collection_set(set_span, line);
+            }
             let name = self.expect_identifier()?;
             self.expect_operator("=");
             let value = self.parse_expression()?;
@@ -740,6 +966,34 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Option<Expr> {
+        if self.match_word("wait") {
+            let start = self.previous_span();
+            let line = start.start.line;
+            self.expect_word("for");
+            let inner = self.parse_unary()?;
+            return Some(self.make_expr(
+                line,
+                span_from_to(start, inner.span),
+                ExprKind::Wait {
+                    expr: Box::new(inner),
+                },
+            ));
+        }
+
+        if self.match_word("call") {
+            let start = self.previous_span();
+            return self.parse_call_expression(start, false);
+        }
+
+        if self.match_word("start") {
+            let start = self.previous_span();
+            self.push_span(
+                "deprecated async invocation syntax; use `call <function> ... asynchronously`",
+                start,
+            );
+            return self.parse_call_expression(start, true);
+        }
+
         if self.match_word("not") {
             let line = self.previous_line_number();
             let inner = self.parse_unary()?;
@@ -773,15 +1027,39 @@ impl Parser {
         let mut expr = self.parse_primary()?;
 
         loop {
-            if self.match_symbol('(') {
+            if self.match_word("with") {
                 let line = expr.line;
-                let arguments = self.parse_argument_list()?;
+                let arguments = self.parse_with_argument_list()?;
+                self.push_span(
+                    "deprecated bare call syntax; use `call <function> with ...`",
+                    span_from_to(expr.span, self.previous_span()),
+                );
                 expr = self.make_expr(
                     line,
                     span_from_to(expr.span, self.previous_span()),
                     ExprKind::Call {
                         callee: Box::new(expr),
                         arguments,
+                        asynchronously: false,
+                    },
+                );
+                continue;
+            }
+
+            if self.match_symbol('(') {
+                let line = expr.line;
+                let arguments = self.parse_argument_list()?;
+                self.push_span(
+                    "deprecated call syntax; use `call <function> with ...`",
+                    span_from_to(expr.span, self.previous_span()),
+                );
+                expr = self.make_expr(
+                    line,
+                    span_from_to(expr.span, self.previous_span()),
+                    ExprKind::Call {
+                        callee: Box::new(expr),
+                        arguments,
+                        asynchronously: false,
                     },
                 );
                 continue;
@@ -811,6 +1089,7 @@ impl Parser {
                     ExprKind::Index {
                         base: Box::new(expr),
                         index: Box::new(index),
+                        access: CollectionAccessKind::Unknown,
                     },
                 );
                 continue;
@@ -841,6 +1120,113 @@ impl Parser {
         Some(expr)
     }
 
+    fn parse_call_expression(
+        &mut self,
+        start_span: SourceSpan,
+        default_async: bool,
+    ) -> Option<Expr> {
+        let mut callee = self.parse_primary()?;
+
+        loop {
+            if self.match_symbol('.') {
+                let line = callee.line;
+                let (member, member_span) = self.expect_identifier_with_span()?;
+                callee = self.make_expr(
+                    line,
+                    span_from_to(callee.span, member_span),
+                    ExprKind::Member {
+                        base: Box::new(callee),
+                        member,
+                    },
+                );
+                continue;
+            }
+            break;
+        }
+
+        let arguments = if self.match_word("with") {
+            self.parse_with_argument_list()?
+        } else {
+            Vec::new()
+        };
+        let asynchronously = if self.match_word("asynchronously") {
+            true
+        } else {
+            default_async
+        };
+        let end_span = if arguments.is_empty() && !asynchronously {
+            callee.span
+        } else {
+            self.previous_span()
+        };
+        Some(self.make_expr(
+            start_span.start.line,
+            span_from_to(start_span, end_span),
+            ExprKind::Call {
+                callee: Box::new(callee),
+                arguments,
+                asynchronously,
+            },
+        ))
+    }
+
+    fn parse_lambda_expression(&mut self, function_span: SourceSpan) -> Option<Expr> {
+        let mut parameters = Vec::new();
+        let mut return_type = None;
+        self.skip_separators();
+
+        while !self.is_eof() && !self.check_word("begin") {
+            if self.match_word("parameter") {
+                parameters.push(self.parse_parameter_decl()?);
+            } else if self.match_word("returns") {
+                if return_type.is_some() {
+                    self.push_span(
+                        "duplicate `returns` clause in lambda expression",
+                        self.previous_span(),
+                    );
+                }
+                return_type = Some(self.parse_type()?);
+            } else {
+                self.push_current(
+                    "expected `parameter`, `returns`, or `begin` in lambda expression",
+                );
+                self.bump();
+            }
+
+            if !self.check_word("begin") {
+                self.skip_required_separator("lambda clauses must be separated");
+            }
+        }
+
+        let return_type = return_type.unwrap_or_else(|| {
+            self.push_span(
+                "lambda expression must include a `returns <type>` clause",
+                function_span,
+            );
+            self.make_type_expr(
+                function_span.start.line,
+                function_span,
+                TypeExprKind::Primitive(PrimitiveType::Nothing),
+            )
+        });
+
+        self.expect_word("begin");
+        self.skip_separators();
+        let body = self.parse_expression()?;
+        self.skip_separators();
+        self.expect_word("end");
+
+        Some(self.make_expr(
+            function_span.start.line,
+            span_from_to(function_span, self.previous_span()),
+            ExprKind::Lambda {
+                parameters,
+                return_type,
+                body: Box::new(body),
+            },
+        ))
+    }
+
     fn parse_primary(&mut self) -> Option<Expr> {
         if self.match_symbol('(') {
             let expr = self.parse_expression()?;
@@ -856,6 +1242,36 @@ impl Parser {
         if self.match_symbol('{') {
             let start_span = self.previous_span();
             return self.parse_map_literal(start_span);
+        }
+
+        if self.match_word("list") {
+            let start_span = self.previous_span();
+            return self.parse_list_block_literal(start_span);
+        }
+
+        if self.match_word("map") {
+            let start_span = self.previous_span();
+            return self.parse_map_block_literal(start_span);
+        }
+
+        if self.match_word("pair") {
+            let start_span = self.previous_span();
+            return self.parse_pair_block_literal(start_span);
+        }
+
+        if self.match_word("function") {
+            let start_span = self.previous_span();
+            return self.parse_lambda_expression(start_span);
+        }
+
+        if self.check_word("value")
+            && (self.check_word_at(1, "in")
+                || self.check_word_at(1, "at")
+                || self.check_word_at(1, "for"))
+        {
+            self.bump();
+            let start_span = self.previous_span();
+            return self.parse_value_lookup(start_span);
         }
 
         match self.current_kind().clone() {
@@ -936,7 +1352,8 @@ impl Parser {
                 let (name, name_span) = self.expect_identifier_with_span()?;
                 let line = name_span.start.line;
                 let type_arguments = self.parse_type_arguments()?;
-                if self.match_word("with") {
+                if self.check_word("with") && self.record_literal_follows_with() {
+                    self.bump();
                     let fields = self.parse_record_fields()?;
                     return Some(self.make_expr(
                         line,
@@ -1024,6 +1441,55 @@ impl Parser {
         ))
     }
 
+    fn parse_list_block_literal(&mut self, start_span: SourceSpan) -> Option<Expr> {
+        let line = start_span.start.line;
+        let mut items = Vec::new();
+        self.skip_optional_separators();
+        self.expect_word("begin");
+        self.skip_required_separator("list block entries must start on a new line");
+
+        while !self.is_eof() && !self.check_word("end") {
+            self.skip_separators();
+            if self.check_word("end") {
+                break;
+            }
+
+            self.expect_word("value");
+            let item = self.parse_expression()?;
+            items.push(item);
+            self.skip_required_separator("list block entries must be separated");
+        }
+
+        self.expect_word("end");
+        Some(self.make_expr(
+            line,
+            span_from_to(start_span, self.previous_span()),
+            ExprKind::List(items),
+        ))
+    }
+
+    fn parse_pair_block_literal(&mut self, start_span: SourceSpan) -> Option<Expr> {
+        let line = start_span.start.line;
+        self.skip_optional_separators();
+        self.expect_word("begin");
+        self.skip_required_separator("pair block entries must start on a new line");
+        self.expect_word("first");
+        let first = self.parse_expression()?;
+        self.skip_required_separator("pair block entries must be separated");
+        self.expect_word("second");
+        let second = self.parse_expression()?;
+        self.skip_optional_separators();
+        self.expect_word("end");
+        Some(self.make_expr(
+            line,
+            span_from_to(start_span, self.previous_span()),
+            ExprKind::Pair {
+                first: Box::new(first),
+                second: Box::new(second),
+            },
+        ))
+    }
+
     fn parse_map_literal(&mut self, start_span: SourceSpan) -> Option<Expr> {
         let line = start_span.start.line;
         let mut entries = Vec::new();
@@ -1063,6 +1529,209 @@ impl Parser {
         ))
     }
 
+    fn parse_map_block_literal(&mut self, start_span: SourceSpan) -> Option<Expr> {
+        let line = start_span.start.line;
+        let mut entries = Vec::new();
+        self.skip_optional_separators();
+        self.expect_word("begin");
+        self.skip_required_separator("map block entries must start on a new line");
+
+        while !self.is_eof() && !self.check_word("end") {
+            self.skip_separators();
+            if self.check_word("end") {
+                break;
+            }
+
+            let key_span = self.current_span();
+            self.expect_word("key");
+            let key = self.parse_expression()?;
+            self.expect_word("value");
+            let value = self.parse_expression()?;
+            entries.push(MapEntryExpr {
+                line: key.line,
+                span: span_from_to(key_span, value.span),
+                key,
+                value,
+            });
+            self.skip_required_separator("map block entries must be separated");
+        }
+
+        self.expect_word("end");
+        Some(self.make_expr(
+            line,
+            span_from_to(start_span, self.previous_span()),
+            ExprKind::Map(entries),
+        ))
+    }
+
+    fn parse_value_lookup(&mut self, start_span: SourceSpan) -> Option<Expr> {
+        let line = start_span.start.line;
+
+        if self.match_word("in") {
+            let base = self.parse_expression()?;
+            if self.match_word("at") {
+                self.expect_word("index");
+                let index = self.parse_expression()?;
+                return Some(self.make_expr(
+                    line,
+                    span_from_to(start_span, index.span),
+                    ExprKind::Index {
+                        base: Box::new(base),
+                        index: Box::new(index),
+                        access: CollectionAccessKind::AtIndex,
+                    },
+                ));
+            }
+
+            if self.match_word("for") {
+                self.expect_word("key");
+                let key = self.parse_expression()?;
+                return Some(self.make_expr(
+                    line,
+                    span_from_to(start_span, key.span),
+                    ExprKind::Index {
+                        base: Box::new(base),
+                        index: Box::new(key),
+                        access: CollectionAccessKind::ForKey,
+                    },
+                ));
+            }
+
+            self.push_current("expected `at index` or `for key` after `value in <collection>`");
+            return None;
+        }
+
+        if self.match_word("at") {
+            let legacy_span = span_from_to(start_span, self.previous_span());
+            self.expect_word("index");
+            let index = self.parse_expression()?;
+            self.expect_word("of");
+            let base = self.parse_expression()?;
+            self.push_span(
+                "deprecated collection access syntax; use `value in <collection> at index <expression>`",
+                legacy_span,
+            );
+            return Some(self.make_expr(
+                line,
+                span_from_to(start_span, base.span),
+                ExprKind::Index {
+                    base: Box::new(base),
+                    index: Box::new(index),
+                    access: CollectionAccessKind::AtIndex,
+                },
+            ));
+        }
+
+        if self.match_word("for") {
+            let legacy_span = span_from_to(start_span, self.previous_span());
+            self.expect_word("key");
+            let key = self.parse_expression()?;
+            self.expect_word("of");
+            let base = self.parse_expression()?;
+            self.push_span(
+                "deprecated collection access syntax; use `value in <collection> for key <expression>`",
+                legacy_span,
+            );
+            return Some(self.make_expr(
+                line,
+                span_from_to(start_span, base.span),
+                ExprKind::Index {
+                    base: Box::new(base),
+                    index: Box::new(key),
+                    access: CollectionAccessKind::ForKey,
+                },
+            ));
+        }
+
+        self.push_current("expected `in`, `at index`, or `for key` after `value`");
+        None
+    }
+
+    fn parse_collection_set(&mut self, set_span: SourceSpan, line: usize) -> Option<Stmt> {
+        if self.match_word("in") {
+            let collection = self.parse_expression()?;
+            if self.match_word("at") {
+                self.expect_word("index");
+                let index = self.parse_expression()?;
+                self.expect_word("to");
+                let value = self.parse_expression()?;
+                return Some(Stmt::SetCollection {
+                    line,
+                    span: span_from_to(set_span, value.span),
+                    collection,
+                    access: CollectionAccessKind::AtIndex,
+                    index,
+                    value,
+                });
+            }
+
+            if self.match_word("for") {
+                self.expect_word("key");
+                let index = self.parse_expression()?;
+                self.expect_word("to");
+                let value = self.parse_expression()?;
+                return Some(Stmt::SetCollection {
+                    line,
+                    span: span_from_to(set_span, value.span),
+                    collection,
+                    access: CollectionAccessKind::ForKey,
+                    index,
+                    value,
+                });
+            }
+
+            self.push_current("expected `at index` or `for key` after `set value in <collection>`");
+            return None;
+        }
+
+        if self.match_word("at") {
+            let legacy_span = span_from_to(set_span, self.previous_span());
+            self.expect_word("index");
+            let index = self.parse_expression()?;
+            self.expect_word("of");
+            let collection = self.parse_expression()?;
+            self.expect_word("to");
+            let value = self.parse_expression()?;
+            self.push_span(
+                "deprecated collection update syntax; use `set value in <collection> at index <expression> to <expression>`",
+                legacy_span,
+            );
+            return Some(Stmt::SetCollection {
+                line,
+                span: span_from_to(set_span, value.span),
+                collection,
+                access: CollectionAccessKind::AtIndex,
+                index,
+                value,
+            });
+        }
+
+        if self.match_word("for") {
+            let legacy_span = span_from_to(set_span, self.previous_span());
+            self.expect_word("key");
+            let index = self.parse_expression()?;
+            self.expect_word("of");
+            let collection = self.parse_expression()?;
+            self.expect_word("to");
+            let value = self.parse_expression()?;
+            self.push_span(
+                "deprecated collection update syntax; use `set value in <collection> for key <expression> to <expression>`",
+                legacy_span,
+            );
+            return Some(Stmt::SetCollection {
+                line,
+                span: span_from_to(set_span, value.span),
+                collection,
+                access: CollectionAccessKind::ForKey,
+                index,
+                value,
+            });
+        }
+
+        self.push_current("expected `in`, `at index`, or `for key` after `set value`");
+        None
+    }
+
     fn parse_argument_list(&mut self) -> Option<Vec<Expr>> {
         let mut arguments = Vec::new();
         self.skip_optional_separators();
@@ -1083,11 +1752,58 @@ impl Parser {
         Some(arguments)
     }
 
+    fn parse_with_argument_list(&mut self) -> Option<Vec<Expr>> {
+        let mut arguments = Vec::new();
+        self.skip_optional_separators();
+        arguments.push(self.parse_expression()?);
+        self.skip_optional_separators();
+        while self.match_symbol(',') {
+            self.skip_optional_separators();
+            arguments.push(self.parse_expression()?);
+            self.skip_optional_separators();
+        }
+        Some(arguments)
+    }
+
     fn parse_type(&mut self) -> Option<TypeExpr> {
         if self.match_symbol('(') {
             let ty = self.parse_type()?;
             self.expect_symbol(')');
             return Some(ty);
+        }
+
+        if self.match_word("function") {
+            let start_span = self.previous_span();
+            let mut parameters = Vec::new();
+            if self.match_word("taking") && !self.check_word("returning") {
+                parameters.push(self.parse_type()?);
+                while self.match_word("and") {
+                    parameters.push(self.parse_type()?);
+                }
+            }
+            self.expect_word("returning");
+            let return_type = self.parse_type()?;
+            return Some(TypeExpr {
+                line: start_span.start.line,
+                span: span_from_to(start_span, return_type.span),
+                kind: TypeExprKind::Function {
+                    parameters,
+                    return_type: Box::new(return_type),
+                },
+            });
+        }
+
+        if self.match_word("pair") {
+            let start_span = self.previous_span();
+            self.expect_word("of");
+            let first = self.parse_type()?;
+            self.expect_word("and");
+            let second = self.parse_type()?;
+            return Some(TypeExpr {
+                line: start_span.start.line,
+                span: span_from_to(start_span, second.span),
+                kind: TypeExprKind::Pair(Box::new(first), Box::new(second)),
+            });
         }
 
         if self.match_word("list") {
@@ -1098,6 +1814,17 @@ impl Parser {
                 line: start_span.start.line,
                 span: span_from_to(start_span, item.span),
                 kind: TypeExprKind::List(Box::new(item)),
+            });
+        }
+
+        if self.match_word("task") {
+            let start_span = self.previous_span();
+            self.expect_word("of");
+            let inner = self.parse_type()?;
+            return Some(TypeExpr {
+                line: start_span.start.line,
+                span: span_from_to(start_span, inner.span),
+                kind: TypeExprKind::Task(Box::new(inner)),
             });
         }
 
@@ -1260,6 +1987,43 @@ impl Parser {
         matches!(self.current_kind(), TokenKind::Word(value) if value == word)
     }
 
+    fn check_word_at(&self, offset: usize, word: &str) -> bool {
+        matches!(
+            self.tokens.get(self.index + offset).map(|token| &token.kind),
+            Some(TokenKind::Word(value)) if value == word
+        )
+    }
+
+    fn record_literal_follows_with(&self) -> bool {
+        let mut index = self.index + 1;
+        while let Some(token) = self.tokens.get(index) {
+            match &token.kind {
+                TokenKind::Newline => {
+                    index += 1;
+                    continue;
+                }
+                TokenKind::Word(word) if word == "note" => {
+                    index += 1;
+                    while let Some(next) = self.tokens.get(index) {
+                        index += 1;
+                        if matches!(next.kind, TokenKind::Newline) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                TokenKind::Word(_) => {
+                    return matches!(
+                        self.tokens.get(index + 1).map(|token| &token.kind),
+                        Some(TokenKind::Operator(op)) if *op == "="
+                    );
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn match_word(&mut self, word: &str) -> bool {
         if self.check_word(word) {
             self.bump();
@@ -1402,6 +2166,14 @@ impl Parser {
             .push(Diagnostic::at_span(message, self.current_span()));
     }
 
+    fn push_span(&mut self, message: impl Into<String>, span: SourceSpan) {
+        self.diagnostics.push(Diagnostic::at_span(message, span));
+    }
+
+    fn make_type_expr(&self, line: usize, span: SourceSpan, kind: TypeExprKind) -> TypeExpr {
+        TypeExpr { line, span, kind }
+    }
+
     fn make_expr(&self, line: usize, span: SourceSpan, kind: ExprKind) -> Expr {
         Expr { line, span, kind }
     }
@@ -1418,6 +2190,7 @@ fn block_end_span(block: &Block) -> Option<SourceSpan> {
     block.statements.last().map(|statement| match statement {
         Stmt::Let { span, .. }
         | Stmt::Set { span, .. }
+        | Stmt::SetCollection { span, .. }
         | Stmt::If { span, .. }
         | Stmt::While { span, .. }
         | Stmt::ForEach { span, .. }
@@ -1430,7 +2203,7 @@ fn block_end_span(block: &Block) -> Option<SourceSpan> {
 #[cfg(test)]
 mod tests {
     use super::parse_source;
-    use crustacean_ast::{Decl, ExprKind, Stmt, TypeExprKind};
+    use crustacean_ast::{CollectionAccessKind, Decl, ExprKind, Stmt, TypeExprKind};
     use crustacean_source::SourceFile;
 
     #[test]
@@ -1440,9 +2213,10 @@ mod tests {
             r#"
 module examples.hello
 
-export define function greet
-    given name as text
-    return text
+function greet
+    visibility public
+    parameter name as text
+    returns text
 begin
     return "Hello, " + name
 end
@@ -1479,13 +2253,14 @@ use examples.math as math
 
 define scoreMap as alias of map of text to integer
 
-define function displayScore
-    given scores as scoreMap
-    and name as text
-    return integer
+function displayScore
+    visibility private
+    parameter scores as scoreMap
+    parameter name as text
+    returns integer
 begin
-    let maybeScore = get(scores, name)
-    return valueOr(maybeScore, 0)
+    let maybeScore = call get with scores, name
+    return call valueOr with maybeScore, 0
 end
 "#,
         );
@@ -1515,11 +2290,12 @@ module examples.v0_3
 
 use app.math exposing add, subtract
 
-define function first of T
-    given items as list of T
-    return optional T
+function first of T
+    visibility private
+    parameter items as list of T
+    returns optional T
 begin
-    return get(items, 0)
+    return call get with items, 0
 end
 
 define authResult as enum with
@@ -1528,9 +2304,10 @@ define authResult as enum with
     lockedOut text
 end
 
-define function authCode
-    given auth as authResult
-    return integer
+function authCode
+    visibility private
+    parameter auth as authResult
+    returns integer
 begin
     match auth
         when success userId then
@@ -1566,5 +2343,709 @@ end
             panic!("expected match statement");
         };
         assert_eq!(arms.len(), 3);
+    }
+
+    #[test]
+    fn parses_canonical_function_with_no_parameters_and_private_visibility() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.zero
+
+function zero
+    visibility private
+    returns integer
+begin
+    return 0
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+        let Decl::Function(function) = &result.program.declarations[0] else {
+            panic!("expected function declaration");
+        };
+
+        assert_eq!(function.name, "zero");
+        assert!(!function.exported);
+        assert!(!function.is_pure);
+        assert!(function.parameters.is_empty());
+        assert!(matches!(function.return_type.kind, TypeExprKind::Primitive(_)));
+    }
+
+    #[test]
+    fn parses_pure_function_clause() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.pure
+
+function normalize
+    visibility public
+    effects pure
+    parameter name as text
+    returns text
+begin
+    return call trim with name
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+        let Decl::Function(function) = &result.program.declarations[0] else {
+            panic!("expected function declaration");
+        };
+        assert!(function.is_pure);
+    }
+
+    #[test]
+    fn warns_for_legacy_function_syntax() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.legacy
+
+export define function greet
+    given name as text
+    and suffix as text
+    return text
+begin
+    return name + suffix
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert_eq!(result.program.declarations.len(), 1);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|diag| diag.message.contains("deprecated function declaration syntax")),
+            "{:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|diag| diag.message.contains("deprecated parameter declaration syntax")),
+            "{:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|diag| diag.message.contains("deprecated parameter continuation syntax")),
+            "{:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|diag| diag.message.contains("deprecated declaration-time `return`")),
+            "{:?}",
+            result.diagnostics
+        );
+    }
+
+    #[test]
+    fn parses_collection_blocks_with_explicit_entry_keywords() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.collections
+
+function build
+    visibility private
+    returns integer
+begin
+    let numbers as list of integer = list
+    begin
+        value 1
+        value 2
+        value 3
+    end
+
+    let scores as map of text to integer = map
+    begin
+        key "ada" value 10
+        key "grace" value 9
+    end
+
+    return value in numbers at index 1
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+        let Decl::Function(function) = &result.program.declarations[0] else {
+            panic!("expected function declaration");
+        };
+
+        let [
+            Stmt::Let { value: numbers, .. },
+            Stmt::Let { value: scores, .. },
+            Stmt::Return {
+                value: Some(lookup),
+                ..
+            },
+        ] = &function.body.statements[..]
+        else {
+            panic!("expected two lets and a return");
+        };
+
+        let ExprKind::List(items) = &numbers.kind else {
+            panic!("expected list literal");
+        };
+        assert_eq!(items.len(), 3);
+
+        let ExprKind::Map(entries) = &scores.kind else {
+            panic!("expected map literal");
+        };
+        assert_eq!(entries.len(), 2);
+
+        let ExprKind::Index { access, .. } = &lookup.kind else {
+            panic!("expected collection lookup");
+        };
+        assert_eq!(*access, CollectionAccessKind::AtIndex);
+    }
+
+    #[test]
+    fn parses_collection_lookup_phrases() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.lookup
+
+function read
+    visibility private
+    parameter name as text
+    returns integer
+begin
+    let numbers as list of integer = list
+    begin
+        value 1
+    end
+    let scores as map of text to integer = map
+    begin
+        key "ada" value 10
+    end
+    value in numbers at index 0
+    value in scores for key "ada"
+    return value in scores for key name
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+        let Decl::Function(function) = &result.program.declarations[0] else {
+            panic!("expected function declaration");
+        };
+
+        let [
+            _,
+            _,
+            Stmt::Expr { expr: list_lookup, .. },
+            Stmt::Expr { expr: map_literal_lookup, .. },
+            Stmt::Return {
+                value: Some(map_variable_lookup),
+                ..
+            },
+        ] = &function.body.statements[..]
+        else {
+            panic!("expected lookup expressions");
+        };
+
+        let ExprKind::Index { access, .. } = &list_lookup.kind else {
+            panic!("expected list lookup");
+        };
+        assert_eq!(*access, CollectionAccessKind::AtIndex);
+
+        let ExprKind::Index { access, .. } = &map_literal_lookup.kind else {
+            panic!("expected map literal key lookup");
+        };
+        assert_eq!(*access, CollectionAccessKind::ForKey);
+
+        let ExprKind::Index { access, .. } = &map_variable_lookup.kind else {
+            panic!("expected map variable key lookup");
+        };
+        assert_eq!(*access, CollectionAccessKind::ForKey);
+    }
+
+    #[test]
+    fn parses_collection_update_phrases() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.update
+
+function updateScore
+    visibility public
+    parameter name as text
+    parameter score as integer
+    returns integer
+begin
+    let numbers as list of integer = list
+    begin
+        value 1
+        value 2
+        value 3
+    end
+    let scores as map of text to integer = map
+    begin
+        key "ada" value 10
+        key "grace" value 9
+    end
+    set value in numbers at index 1 to 99
+    set value in scores for key "ada" to 11
+    set value in scores for key name to score
+    return value in scores for key name
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+        let Decl::Function(function) = &result.program.declarations[0] else {
+            panic!("expected function declaration");
+        };
+
+        let [
+            _,
+            _,
+            Stmt::SetCollection { access: list_access, .. },
+            Stmt::SetCollection { access: map_literal_access, .. },
+            Stmt::SetCollection { access: map_variable_access, .. },
+            Stmt::Return { .. },
+        ] = &function.body.statements[..]
+        else {
+            panic!("expected collection update statements");
+        };
+
+        assert_eq!(*list_access, CollectionAccessKind::AtIndex);
+        assert_eq!(*map_literal_access, CollectionAccessKind::ForKey);
+        assert_eq!(*map_variable_access, CollectionAccessKind::ForKey);
+    }
+
+    #[test]
+    fn warns_for_legacy_collection_update_phrases() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.update
+
+function update
+    visibility private
+    returns integer
+begin
+    set value at index 1 of numbers to 99
+    return 0
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|diag| diag.message.contains("deprecated collection update syntax")),
+            "{:?}",
+            result.diagnostics
+        );
+    }
+
+    #[test]
+    fn warns_for_legacy_collection_lookup_phrases() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.lookup
+
+function read
+    visibility private
+    returns integer
+begin
+    return value at index 1 of numbers
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|diag| diag.message.contains("deprecated collection access syntax")),
+            "{:?}",
+            result.diagnostics
+        );
+    }
+
+    #[test]
+    fn parses_async_function_task_type_and_wait_call_expressions() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.async.lookup
+
+function fetchScore
+    visibility public
+    runs asynchronously
+    parameter name as text
+    returns integer
+begin
+    return 10
+end
+
+function lookupScore
+    visibility public
+    parameter name as text
+    returns integer
+begin
+    let pendingScore as task of integer = call fetchScore with name asynchronously
+    return wait for pendingScore
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+        let Decl::Function(fetch_score) = &result.program.declarations[0] else {
+            panic!("expected async function declaration");
+        };
+        assert!(fetch_score.runs_asynchronously);
+
+        let Decl::Function(lookup_score) = &result.program.declarations[1] else {
+            panic!("expected lookup function declaration");
+        };
+        let [
+            Stmt::Let {
+                ty: Some(task_type),
+                value: call_expr,
+                ..
+            },
+            Stmt::Return {
+                value: Some(wait_expr),
+                ..
+            },
+        ] = &lookup_score.body.statements[..]
+        else {
+            panic!("expected let and return statements");
+        };
+
+        assert!(matches!(task_type.kind, TypeExprKind::Task(_)));
+        assert!(matches!(
+            call_expr.kind,
+            ExprKind::Call {
+                asynchronously: true,
+                ..
+            }
+        ));
+        assert!(matches!(wait_expr.kind, ExprKind::Wait { .. }));
+    }
+
+    #[test]
+    fn parses_function_types_for_aliases_and_parameters() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.function_values
+
+export define reducer as alias of function taking integer and integer returning integer
+
+function apply
+    visibility public
+    parameter op as function taking integer and integer returning integer
+    returns integer
+begin
+    return call op with 1, 2
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+        let Decl::Alias(alias) = &result.program.declarations[0] else {
+            panic!("expected alias declaration");
+        };
+        assert!(matches!(
+            alias.target.kind,
+            TypeExprKind::Function {
+                ref parameters,
+                return_type: _,
+            } if parameters.len() == 2
+        ));
+
+        let Decl::Function(function) = &result.program.declarations[1] else {
+            panic!("expected function declaration");
+        };
+        let TypeExprKind::Function {
+            parameters,
+            return_type,
+        } = &function.parameters[0].ty.kind
+        else {
+            panic!("expected function type parameter");
+        };
+        assert_eq!(parameters.len(), 2);
+        assert!(matches!(
+            return_type.kind,
+            TypeExprKind::Primitive(crustacean_ast::PrimitiveType::Integer)
+        ));
+    }
+
+    #[test]
+    fn parses_lambda_expression_surface() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.lambda_values
+
+function makeAdder
+    visibility public
+    parameter amount as integer
+    returns function taking integer returning integer
+begin
+    return function
+        parameter value as integer
+        returns integer
+    begin
+        value + amount
+    end
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+        let Decl::Function(function) = &result.program.declarations[0] else {
+            panic!("expected function declaration");
+        };
+        let [Stmt::Return { value: Some(expr), .. }] = &function.body.statements[..] else {
+            panic!("expected lambda return");
+        };
+        let ExprKind::Lambda {
+            parameters,
+            return_type,
+            body,
+        } = &expr.kind
+        else {
+            panic!("expected lambda expression");
+        };
+        assert_eq!(parameters.len(), 1);
+        assert!(matches!(
+            return_type.kind,
+            TypeExprKind::Primitive(crustacean_ast::PrimitiveType::Integer)
+        ));
+        assert!(matches!(body.kind, ExprKind::Binary { .. }));
+    }
+
+    #[test]
+    fn parses_literal_and_wildcard_match_patterns() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.match_literals
+
+function classify
+    visibility public
+    parameter flag as boolean
+    returns text
+begin
+    match flag
+        when true then
+            return "yes"
+        when any then
+            return "no"
+    end
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+        let Decl::Function(function) = &result.program.declarations[0] else {
+            panic!("expected function declaration");
+        };
+        let [Stmt::Match { arms, .. }] = &function.body.statements[..] else {
+            panic!("expected match statement");
+        };
+        assert!(matches!(
+            arms[0].pattern.kind,
+            crustacean_ast::MatchPatternKind::Boolean(true)
+        ));
+        assert!(matches!(
+            arms[1].pattern.kind,
+            crustacean_ast::MatchPatternKind::Wildcard
+        ));
+    }
+
+    #[test]
+    fn parses_pair_types_and_literals() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.pairs
+
+function buildPair
+    visibility public
+    returns pair of integer and text
+begin
+    return pair
+    begin
+        first 1
+        second "ada"
+    end
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+        let Decl::Function(function) = &result.program.declarations[0] else {
+            panic!("expected function declaration");
+        };
+        assert!(matches!(function.return_type.kind, TypeExprKind::Pair(_, _)));
+        let [Stmt::Return { value: Some(expr), .. }] = &function.body.statements[..] else {
+            panic!("expected pair return");
+        };
+        assert!(matches!(expr.kind, ExprKind::Pair { .. }));
+    }
+
+    #[test]
+    fn parses_with_call_syntax_for_multiple_arguments() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.calls
+
+function add
+    visibility public
+    parameter left as integer
+    parameter right as integer
+    returns integer
+begin
+    return left + right
+end
+
+function compute
+    visibility private
+    returns integer
+begin
+    return call add with 1, 2
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+        let Decl::Function(function) = &result.program.declarations[1] else {
+            panic!("expected compute function");
+        };
+        let [Stmt::Return { value: Some(expr), .. }] = &function.body.statements[..] else {
+            panic!("expected return statement");
+        };
+        assert!(matches!(
+            expr.kind,
+            ExprKind::Call {
+                ref arguments,
+                asynchronously: false,
+                ..
+            } if arguments.len() == 2
+        ));
+    }
+
+    #[test]
+    fn warns_for_legacy_start_and_bare_call_syntax() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.calls
+
+function fetchScore
+    visibility private
+    runs asynchronously
+    parameter name as text
+    returns integer
+begin
+    return 10
+end
+
+function oldStyle
+    visibility private
+    parameter name as text
+    returns integer
+begin
+    let pendingScore as task of integer = start fetchScore with name
+    return add with 1, 2
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|diag| diag.message.contains("deprecated async invocation syntax")),
+            "{:?}",
+            result.diagnostics
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|diag| diag.message.contains("deprecated bare call syntax")),
+            "{:?}",
+            result.diagnostics
+        );
+    }
+
+    #[test]
+    fn parses_external_binding_function_clause() {
+        let source = SourceFile::new(
+            "test.crs",
+            r#"
+module examples.external_lodash
+
+function chunkText
+    visibility public
+    external binding lodash.chunk
+    parameter items as list of text
+    parameter size as integer
+    returns list of list of text
+end
+"#,
+        );
+
+        let result = parse_source(&source);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let Decl::Function(function) = &result.program.declarations[0] else {
+            panic!("expected function declaration");
+        };
+        let binding = function
+            .external_binding
+            .as_ref()
+            .expect("expected external binding");
+        assert_eq!(binding.path.0, vec!["lodash".to_string(), "chunk".to_string()]);
+        assert!(function.body.statements.is_empty());
     }
 }

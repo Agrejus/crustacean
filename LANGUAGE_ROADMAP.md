@@ -50,6 +50,49 @@ Working spec documents:
 
 - `V0_2_SPEC.md`: concrete `v0.2` syntax and semantics
 - `V0_3_PRE_SPEC.md`: pre-spec for generics, tagged enums, and `match`
+- `V0_4_ASYNC_PRE_SPEC.md`: pre-spec for capability-based `async`
+
+## Feature Tiers
+
+Crustacean should distinguish between three kinds of language features:
+
+### 1. Portable core
+
+These features must behave consistently across all supported backends.
+
+Examples:
+
+- records
+- plain enums
+- control flow
+- lists, maps, `optional`, and `result`
+- `v0.2` helper functions
+- `v0.3` generics, tagged enums, and `match`
+
+### 2. Capability features
+
+These features are part of the language, but a backend may only accept them if
+it can either:
+
+- support them natively
+- lower them to an equivalent runtime model
+
+Otherwise the backend must reject the program with a clear capability error.
+
+Important rule:
+
+- capability features must not be silently ignored
+
+This rule is especially important for semantics that affect ordering,
+concurrency, failure behavior, or resource management.
+
+### 3. Backend extensions
+
+These are target-specific conveniences and should be avoided unless the project
+has a very strong reason to add them later.
+
+The language should stay centered on the portable core plus carefully chosen
+capability features.
 
 ## `v0.2`: Ergonomic Portable Core
 
@@ -203,9 +246,10 @@ Defer unless clearly necessary:
 Recommended syntax:
 
 ```text
-define function first of T
-    given items as list of T
-    return optional T
+function first of T
+    visibility private
+    parameter items as list of T
+    returns optional T
 begin
     return get(items, 0)
 end
@@ -266,13 +310,16 @@ use app.auth as auth
 use app.math exposing add, subtract
 ```
 
-## `v0.4`: Abstraction Layer
+## `v0.4`: Capability And Abstraction Layer
 
 Goal:
-Add higher-level abstraction only after the generic algebraic core is stable.
+Add carefully scoped capability features and higher-level abstraction only after
+the generic algebraic core is stable.
 
 Add:
 
+- `async` / `await`
+- `promise of T`
 - traits/interfaces
 - constrained generics
 - effect/error improvements
@@ -283,6 +330,19 @@ Possible reconsideration:
 
 Do not rush this phase.
 It changes the feel of the language more than any earlier version.
+
+### `v0.4` capability rule
+
+This is the version where the roadmap should stop pretending every valuable
+feature belongs in the always-portable core.
+
+Recommended rule:
+
+- `async` is a capability feature
+- unsupported backends must reject async programs clearly
+- unsupported backends must not silently erase async semantics
+
+See `V0_4_ASYNC_PRE_SPEC.md` for the concrete first-pass async proposal.
 
 ## Why Methods Are Deferred
 

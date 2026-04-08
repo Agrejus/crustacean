@@ -6,9 +6,10 @@ export define orderStatus as enum with
     cancelled
 end
 
-export define function normalizeStatus
-    given wasPaid as boolean
-    return orderStatus
+function normalizeStatus
+    visibility public
+    parameter wasPaid as boolean
+    returns orderStatus
 begin
     if wasPaid then
         return orderStatus.paid

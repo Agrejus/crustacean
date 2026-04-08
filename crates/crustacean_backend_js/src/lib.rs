@@ -1,11 +1,50 @@
+use std::collections::BTreeMap;
+
 use crustacean_hir as hir;
 use crustacean_types::Type;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmitOptions {
+    pub external_packages: BTreeMap<String, ExternalPackageInterop>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalPackageInterop {
+    pub package: String,
+    pub mode: ExternalImportMode,
+    pub symbol: Option<String>,
+    pub member: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalImportMode {
+    Default,
+    Module,
+    Namespace,
+}
+
 pub fn emit_module(module: &hir::Module) -> String {
+    emit_module_with_options(module, &EmitOptions::default())
+}
+
+pub fn emit_module_with_options(module: &hir::Module, options: &EmitOptions) -> String {
     let mut out = String::new();
 
     if let Some(name) = &module.name {
         out.push_str(&format!("// module {name}\n\n"));
+    }
+
+    let external_imports = emit_external_imports(module, options);
+    for import_line in &external_imports {
+        out.push_str(import_line);
+        out.push('\n');
+    }
+    if !external_imports.is_empty() {
+        out.push('\n');
+    }
+
+    if module_uses_read_text_file(module) {
+        out.push_str("const fs = require(\"node:fs\");\nconst path = require(\"node:path\");\n\n");
     }
 
     if module_uses_indexing(module) {
@@ -26,6 +65,12 @@ pub fn emit_module(module: &hir::Module) -> String {
         );
     }
 
+    if module_uses_read_text_file(module) {
+        out.push_str(
+            "function crustReadTextFile(fileSystem, filePath) {\n    try {\n        const fullPath = path.join(fileSystem.basePath, filePath);\n        return { kind: \"ok\", value: fs.readFileSync(fullPath, \"utf8\") };\n    } catch (error) {\n        return { kind: \"error\", value: String(error) };\n    }\n}\n\n",
+        );
+    }
+
     for record in &module.records {
         out.push_str(&emit_record(record));
         out.push('\n');
@@ -37,7 +82,7 @@ pub fn emit_module(module: &hir::Module) -> String {
     }
 
     for function in &module.functions {
-        out.push_str(&emit_function(function));
+        out.push_str(&emit_function(function, options));
         out.push('\n');
     }
 
@@ -86,8 +131,9 @@ fn emit_enum(enm: &hir::EnumDecl) -> String {
     out
 }
 
-fn emit_function(function: &hir::FunctionDecl) -> String {
+fn emit_function(function: &hir::FunctionDecl, options: &EmitOptions) -> String {
     let export = if function.exported { "export " } else { "" };
+    let async_prefix = if function.runs_asynchronously { "async " } else { "" };
     let mut out = String::new();
     if !function.type_params.is_empty() {
         for type_param in &function.type_params {
@@ -101,10 +147,126 @@ fn emit_function(function: &hir::FunctionDecl) -> String {
         .collect::<Vec<_>>()
         .join(", ");
 
-    out.push_str(&format!("{export}function {}({parameters}) {{\n", function.name));
-    out.push_str(&emit_block(&function.body, 1));
+    out.push_str(&format!("{export}{async_prefix}function {}({parameters}) {{\n", function.name));
+    if let Some(binding) = &function.external_binding {
+        let call_target = emit_external_call_target(function, binding, options);
+        if function.return_type == Type::Nothing {
+            out.push_str(&format!("    {call_target}({parameters});\n"));
+        } else {
+            out.push_str(&format!("    return {call_target}({parameters});\n"));
+        }
+    } else {
+        out.push_str(&emit_block(&function.body, 1));
+    }
     out.push_str("}\n");
     out
+}
+
+fn emit_external_imports(module: &hir::Module, options: &EmitOptions) -> Vec<String> {
+    let mut imports = Vec::new();
+    for function in &module.functions {
+        let Some(binding) = &function.external_binding else {
+            continue;
+        };
+        let package = options
+            .external_packages
+            .get(&binding.package_alias)
+            .unwrap_or_else(|| panic!("missing external package mapping for `{}`", binding.package_alias));
+        match package.mode {
+            ExternalImportMode::Default => {
+                let symbol = package
+                    .symbol
+                    .clone()
+                    .unwrap_or_else(|| binding.package_alias.clone());
+                let line = format!("const {symbol} = require({:?});", package.package);
+                if !imports.contains(&line) {
+                    imports.push(line);
+                }
+            }
+            ExternalImportMode::Namespace => {
+                let symbol = package
+                    .symbol
+                    .clone()
+                    .unwrap_or_else(|| binding.package_alias.clone());
+                let line = format!("const {symbol} = require({:?});", package.package);
+                if !imports.contains(&line) {
+                    imports.push(line);
+                }
+            }
+            ExternalImportMode::Module => {
+                let root_member = binding.member_path[0].clone();
+                let local_name = external_local_name(function);
+                let line = format!(
+                    "const {{ {}: {} }} = require({:?});",
+                    root_member, local_name, package.package
+                );
+                if !imports.contains(&line) {
+                    imports.push(line);
+                }
+            }
+        }
+    }
+    imports
+}
+
+fn emit_external_call_target(
+    function: &hir::FunctionDecl,
+    binding: &hir::ExternalBindingDecl,
+    options: &EmitOptions,
+) -> String {
+    let package = options
+        .external_packages
+        .get(&binding.package_alias)
+        .unwrap_or_else(|| panic!("missing external package mapping for `{}`", binding.package_alias));
+    match package.mode {
+        ExternalImportMode::Module => {
+            let mut path = external_local_name(function);
+            if binding.member_path.len() > 1 {
+                path.push('.');
+                path.push_str(&binding.member_path[1..].join("."));
+            }
+            path
+        }
+        ExternalImportMode::Default | ExternalImportMode::Namespace => {
+            let mut segments = vec![
+                package
+                    .symbol
+                    .clone()
+                    .unwrap_or_else(|| binding.package_alias.clone()),
+            ];
+            if let Some(member) = &package.member {
+                segments.push(member.clone());
+            }
+            segments.extend(binding.member_path.iter().cloned());
+            segments.join(".")
+        }
+    }
+}
+
+fn external_local_name(function: &hir::FunctionDecl) -> String {
+    format!("crustExt{}", to_pascal_case(&function.name))
+}
+
+fn to_pascal_case(name: &str) -> String {
+    let mut out = String::new();
+    let mut uppercase_next = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if uppercase_next {
+                out.push(ch.to_ascii_uppercase());
+                uppercase_next = false;
+            } else {
+                out.push(ch);
+            }
+        } else {
+            uppercase_next = true;
+        }
+    }
+    if out.is_empty() {
+        String::from("External")
+    } else {
+        out
+    }
 }
 
 fn emit_block(block: &hir::Block, depth: usize) -> String {
@@ -132,6 +294,26 @@ fn emit_stmt(statement: &hir::Stmt, depth: usize) -> String {
         hir::Stmt::Set { name, value, .. } => {
             format!("{indent}{name} = {};\n", emit_expr(value))
         }
+        hir::Stmt::SetCollection {
+            collection,
+            access,
+            index,
+            value,
+            ..
+        } => match access {
+            hir::CollectionAccessKind::AtIndex => format!(
+                "{indent}{}[{}] = {};\n",
+                emit_expr(collection),
+                emit_expr(index),
+                emit_expr(value)
+            ),
+            hir::CollectionAccessKind::ForKey => format!(
+                "{indent}{}.set({}, {});\n",
+                emit_expr(collection),
+                emit_expr(index),
+                emit_expr(value)
+            ),
+        },
         hir::Stmt::If {
             condition,
             then_block,
@@ -198,6 +380,20 @@ fn emit_expr(expr: &hir::Expr) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        hir::ExprKind::Pair { first, second } => {
+            format!("[{}, {}]", emit_expr(first), emit_expr(second))
+        }
+        hir::ExprKind::Lambda {
+            parameters, body, ..
+        } => format!(
+            "(({}) => {})",
+            parameters
+                .iter()
+                .map(|param| param.name.clone())
+                .collect::<Vec<_>>()
+                .join(", "),
+            emit_expr(body)
+        ),
         hir::ExprKind::EnumValue {
             variant_name,
             is_tagged,
@@ -214,7 +410,7 @@ fn emit_expr(expr: &hir::Expr) -> String {
             }
         }
         hir::ExprKind::BuiltinCall { kind, arguments } => emit_builtin_call(kind, arguments),
-        hir::ExprKind::Call { callee, arguments } => format!(
+        hir::ExprKind::Call { callee, arguments, .. } => format!(
             "{}({})",
             emit_expr(callee),
             arguments
@@ -223,7 +419,12 @@ fn emit_expr(expr: &hir::Expr) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        hir::ExprKind::Member { base, member } => format!("{}.{}", emit_expr(base), member),
+        hir::ExprKind::Wait { expr } => format!("await {}", emit_expr(expr)),
+        hir::ExprKind::Member { base, member } => match &base.ty {
+            Type::Pair(_, _) if member == "first" => format!("{}[0]", emit_expr(base)),
+            Type::Pair(_, _) if member == "second" => format!("{}[1]", emit_expr(base)),
+            _ => format!("{}.{}", emit_expr(base), member),
+        },
         hir::ExprKind::Index { base, index } => match &base.ty {
             Type::Map(_, _) => format!("crustGetMap({}, {})", emit_expr(base), emit_expr(index)),
             Type::List(_) => format!("crustGetList({}, {})", emit_expr(base), emit_expr(index)),
@@ -277,6 +478,51 @@ fn emit_builtin_call(kind: &hir::BuiltinCallKind, arguments: &[hir::Expr]) -> St
             emit_expr(&arguments[1])
         ),
         hir::BuiltinCallKind::ToText => format!("String({})", emit_expr(&arguments[0])),
+        hir::BuiltinCallKind::ToJson => emit_json_expr(&arguments[0]),
+        hir::BuiltinCallKind::SendHttp => {
+            unreachable!("HTTP capability emission should be rejected before JavaScript codegen")
+        }
+        hir::BuiltinCallKind::ReadTextFile => format!(
+            "crustReadTextFile({}, {})",
+            emit_expr(&arguments[0]),
+            emit_expr(&arguments[1])
+        ),
+        hir::BuiltinCallKind::StartsWith => {
+            format!("{}.startsWith({})", emit_expr(&arguments[0]), emit_expr(&arguments[1]))
+        }
+        hir::BuiltinCallKind::EndsWith => {
+            format!("{}.endsWith({})", emit_expr(&arguments[0]), emit_expr(&arguments[1]))
+        }
+        hir::BuiltinCallKind::Trim => format!("{}.trim()", emit_expr(&arguments[0])),
+        hir::BuiltinCallKind::Join => {
+            format!("{}.join({})", emit_expr(&arguments[0]), emit_expr(&arguments[1]))
+        }
+        hir::BuiltinCallKind::Uppercase => format!("{}.toUpperCase()", emit_expr(&arguments[0])),
+        hir::BuiltinCallKind::Lowercase => format!("{}.toLowerCase()", emit_expr(&arguments[0])),
+        hir::BuiltinCallKind::Split => {
+            format!("{}.split({})", emit_expr(&arguments[0]), emit_expr(&arguments[1]))
+        }
+        hir::BuiltinCallKind::ReplaceAll => format!(
+            "{}.split({}).join({})",
+            emit_expr(&arguments[0]),
+            emit_expr(&arguments[1]),
+            emit_expr(&arguments[2])
+        ),
+        hir::BuiltinCallKind::CurrentUnixSeconds => String::from("Math.floor(Date.now() / 1000)"),
+        hir::BuiltinCallKind::CurrentUnixMilliseconds => String::from("Date.now()"),
+        hir::BuiltinCallKind::Absolute => format!("Math.abs({})", emit_expr(&arguments[0])),
+        hir::BuiltinCallKind::Minimum => {
+            format!("Math.min({}, {})", emit_expr(&arguments[0]), emit_expr(&arguments[1]))
+        }
+        hir::BuiltinCallKind::Maximum => {
+            format!("Math.max({}, {})", emit_expr(&arguments[0]), emit_expr(&arguments[1]))
+        }
+        hir::BuiltinCallKind::Transform => {
+            format!("{}.map({})", emit_expr(&arguments[0]), emit_expr(&arguments[1]))
+        }
+        hir::BuiltinCallKind::Filter => {
+            format!("{}.filter({})", emit_expr(&arguments[0]), emit_expr(&arguments[1]))
+        }
         hir::BuiltinCallKind::Get => match arguments[0].ty {
             Type::Map(_, _) => format!(
                 "crustGetMapOptional({}, {})",
@@ -298,6 +544,30 @@ fn emit_builtin_call(kind: &hir::BuiltinCallKind, arguments: &[hir::Expr]) -> St
         ),
         hir::BuiltinCallKind::IsOk => format!("{}.kind === \"ok\"", emit_expr(&arguments[0])),
         hir::BuiltinCallKind::IsError => format!("{}.kind === \"error\"", emit_expr(&arguments[0])),
+    }
+}
+
+fn emit_json_expr(expr: &hir::Expr) -> String {
+    let value = emit_expr(expr);
+    emit_json_value(&value, &expr.ty)
+}
+
+fn emit_json_value(value: &str, ty: &Type) -> String {
+    match ty {
+        Type::Integer | Type::Decimal | Type::Boolean | Type::Text => {
+            format!("JSON.stringify({value})")
+        }
+        Type::List(item) => {
+            let item_json = emit_json_value("item", item);
+            format!("(\"[\" + {value}.map((item) => {item_json}).join(\",\") + \"]\")")
+        }
+        Type::Map(key, item) if key.as_ref() == &Type::Text => {
+            let item_json = emit_json_value("entry[1]", item);
+            format!(
+                "(\"{{\" + Array.from({value}.entries()).sort((left, right) => left[0].localeCompare(right[0])).map((entry) => JSON.stringify(entry[0]) + \":\" + {item_json}).join(\",\") + \"}}\")"
+            )
+        }
+        _ => unreachable!("unsupported type for JSON emission: {}", ty.display_name()),
     }
 }
 
@@ -324,9 +594,22 @@ fn emit_jsdoc_type(ty: &Type) -> String {
         Type::Boolean => String::from("boolean"),
         Type::Text => String::from("string"),
         Type::Nothing => String::from("void"),
+        Type::Function(parameters, return_type) => format!(
+            "function({}): {}",
+            parameters
+                .iter()
+                .map(emit_jsdoc_type)
+                .collect::<Vec<_>>()
+                .join(", "),
+            emit_jsdoc_type(return_type)
+        ),
+        Type::Pair(first, second) => {
+            format!("[{}, {}]", emit_jsdoc_type(first), emit_jsdoc_type(second))
+        }
         Type::Named(name) => name.clone(),
         Type::Applied(name, _) => name.clone(),
         Type::TypeParam(name) => name.clone(),
+        Type::Task(inner) => format!("Promise<{}>", emit_jsdoc_type(inner)),
         Type::List(item) => format!("Array<{}>", emit_jsdoc_type(item)),
         Type::Map(key, value) => format!("Map<{}, {}>", emit_jsdoc_type(key), emit_jsdoc_type(value)),
         Type::Optional(inner) => format!("{{ kind: \"some\", value: {} }}|{{ kind: \"none\" }}", emit_jsdoc_type(inner)),
@@ -362,6 +645,11 @@ fn emit_match_condition(
     pattern: &hir::MatchPattern,
 ) -> (String, Option<(String, String)>) {
     match &pattern.kind {
+        hir::MatchPatternKind::Wildcard => (String::from("true"), None),
+        hir::MatchPatternKind::Integer(value) => (format!("{subject_expr} === {value}"), None),
+        hir::MatchPatternKind::Decimal(value) => (format!("{subject_expr} === {value}"), None),
+        hir::MatchPatternKind::Boolean(value) => (format!("{subject_expr} === {value}"), None),
+        hir::MatchPatternKind::Text(value) => (format!("{subject_expr} === {value:?}"), None),
         hir::MatchPatternKind::Some(binding) => (
             format!("{subject_expr}.kind === \"some\""),
             binding
@@ -403,6 +691,13 @@ fn module_uses_indexing(module: &hir::Module) -> bool {
     module.functions.iter().any(|function| block_uses_indexing(&function.body))
 }
 
+fn module_uses_read_text_file(module: &hir::Module) -> bool {
+    module
+        .functions
+        .iter()
+        .any(|function| block_uses_read_text_file(&function.body))
+}
+
 fn module_uses_safe_get(module: &hir::Module) -> bool {
     module.functions.iter().any(|function| block_uses_safe_get(&function.body))
 }
@@ -415,10 +710,20 @@ fn block_uses_safe_get(block: &hir::Block) -> bool {
     block.statements.iter().any(stmt_uses_safe_get)
 }
 
+fn block_uses_read_text_file(block: &hir::Block) -> bool {
+    block.statements.iter().any(stmt_uses_read_text_file)
+}
+
 fn stmt_uses_indexing(statement: &hir::Stmt) -> bool {
     match statement {
         hir::Stmt::Let { value, .. } => expr_uses_indexing(value),
         hir::Stmt::Set { value, .. } => expr_uses_indexing(value),
+        hir::Stmt::SetCollection {
+            collection,
+            index,
+            value,
+            ..
+        } => expr_uses_indexing(collection) || expr_uses_indexing(index) || expr_uses_indexing(value),
         hir::Stmt::If {
             condition,
             then_block,
@@ -447,6 +752,12 @@ fn stmt_uses_safe_get(statement: &hir::Stmt) -> bool {
     match statement {
         hir::Stmt::Let { value, .. } => expr_uses_safe_get(value),
         hir::Stmt::Set { value, .. } => expr_uses_safe_get(value),
+        hir::Stmt::SetCollection {
+            collection,
+            index,
+            value,
+            ..
+        } => expr_uses_safe_get(collection) || expr_uses_safe_get(index) || expr_uses_safe_get(value),
         hir::Stmt::If {
             condition,
             then_block,
@@ -471,6 +782,45 @@ fn stmt_uses_safe_get(statement: &hir::Stmt) -> bool {
     }
 }
 
+fn stmt_uses_read_text_file(statement: &hir::Stmt) -> bool {
+    match statement {
+        hir::Stmt::Let { value, .. } => expr_uses_read_text_file(value),
+        hir::Stmt::Set { value, .. } => expr_uses_read_text_file(value),
+        hir::Stmt::SetCollection {
+            collection,
+            index,
+            value,
+            ..
+        } => {
+            expr_uses_read_text_file(collection)
+                || expr_uses_read_text_file(index)
+                || expr_uses_read_text_file(value)
+        }
+        hir::Stmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            expr_uses_read_text_file(condition)
+                || block_uses_read_text_file(then_block)
+                || else_block.as_ref().is_some_and(block_uses_read_text_file)
+        }
+        hir::Stmt::While { condition, body, .. } => {
+            expr_uses_read_text_file(condition) || block_uses_read_text_file(body)
+        }
+        hir::Stmt::ForEach { iterable, body, .. } => {
+            expr_uses_read_text_file(iterable) || block_uses_read_text_file(body)
+        }
+        hir::Stmt::Return { value, .. } => value.as_ref().is_some_and(expr_uses_read_text_file),
+        hir::Stmt::Match { subject, arms, .. } => {
+            expr_uses_read_text_file(subject)
+                || arms.iter().any(|arm| block_uses_read_text_file(&arm.body))
+        }
+        hir::Stmt::Expr { expr, .. } => expr_uses_read_text_file(expr),
+    }
+}
+
 fn expr_uses_indexing(expr: &hir::Expr) -> bool {
     match &expr.kind {
         hir::ExprKind::Index { .. } => true,
@@ -478,10 +828,15 @@ fn expr_uses_indexing(expr: &hir::Expr) -> bool {
         hir::ExprKind::Map(entries) => entries
             .iter()
             .any(|entry| expr_uses_indexing(&entry.key) || expr_uses_indexing(&entry.value)),
+        hir::ExprKind::Pair { first, second } => {
+            expr_uses_indexing(first) || expr_uses_indexing(second)
+        }
+        hir::ExprKind::Lambda { body, .. } => expr_uses_indexing(body),
         hir::ExprKind::BuiltinCall { arguments, .. } => arguments.iter().any(expr_uses_indexing),
-        hir::ExprKind::Call { callee, arguments } => {
+        hir::ExprKind::Call { callee, arguments, .. } => {
             expr_uses_indexing(callee) || arguments.iter().any(expr_uses_indexing)
         }
+        hir::ExprKind::Wait { expr } => expr_uses_indexing(expr),
         hir::ExprKind::Member { base, .. } => expr_uses_indexing(base),
         hir::ExprKind::Unary { expr, .. } => expr_uses_indexing(expr),
         hir::ExprKind::Binary { left, right, .. } => {
@@ -514,9 +869,14 @@ fn expr_uses_safe_get(expr: &hir::Expr) -> bool {
         hir::ExprKind::Map(entries) => entries
             .iter()
             .any(|entry| expr_uses_safe_get(&entry.key) || expr_uses_safe_get(&entry.value)),
-        hir::ExprKind::Call { callee, arguments } => {
+        hir::ExprKind::Pair { first, second } => {
+            expr_uses_safe_get(first) || expr_uses_safe_get(second)
+        }
+        hir::ExprKind::Lambda { body, .. } => expr_uses_safe_get(body),
+        hir::ExprKind::Call { callee, arguments, .. } => {
             expr_uses_safe_get(callee) || arguments.iter().any(expr_uses_safe_get)
         }
+        hir::ExprKind::Wait { expr } => expr_uses_safe_get(expr),
         hir::ExprKind::Member { base, .. } => expr_uses_safe_get(base),
         hir::ExprKind::Index { base, index } => {
             expr_uses_safe_get(base) || expr_uses_safe_get(index)
@@ -531,6 +891,49 @@ fn expr_uses_safe_get(expr: &hir::Expr) -> bool {
         hir::ExprKind::Some(value)
         | hir::ExprKind::Ok(value)
         | hir::ExprKind::Error(value) => expr_uses_safe_get(value),
+        hir::ExprKind::Integer(_)
+        | hir::ExprKind::Decimal(_)
+        | hir::ExprKind::Boolean(_)
+        | hir::ExprKind::Text(_)
+        | hir::ExprKind::Name(_)
+        | hir::ExprKind::EnumValue { .. }
+        | hir::ExprKind::None => false,
+    }
+}
+
+fn expr_uses_read_text_file(expr: &hir::Expr) -> bool {
+    match &expr.kind {
+        hir::ExprKind::BuiltinCall {
+            kind: hir::BuiltinCallKind::ReadTextFile,
+            ..
+        } => true,
+        hir::ExprKind::BuiltinCall { arguments, .. } => arguments.iter().any(expr_uses_read_text_file),
+        hir::ExprKind::List(items) => items.iter().any(expr_uses_read_text_file),
+        hir::ExprKind::Map(entries) => entries
+            .iter()
+            .any(|entry| expr_uses_read_text_file(&entry.key) || expr_uses_read_text_file(&entry.value)),
+        hir::ExprKind::Pair { first, second } => {
+            expr_uses_read_text_file(first) || expr_uses_read_text_file(second)
+        }
+        hir::ExprKind::Lambda { body, .. } => expr_uses_read_text_file(body),
+        hir::ExprKind::Call { callee, arguments, .. } => {
+            expr_uses_read_text_file(callee) || arguments.iter().any(expr_uses_read_text_file)
+        }
+        hir::ExprKind::Wait { expr } => expr_uses_read_text_file(expr),
+        hir::ExprKind::Member { base, .. } => expr_uses_read_text_file(base),
+        hir::ExprKind::Index { base, index } => {
+            expr_uses_read_text_file(base) || expr_uses_read_text_file(index)
+        }
+        hir::ExprKind::Unary { expr, .. } => expr_uses_read_text_file(expr),
+        hir::ExprKind::Binary { left, right, .. } => {
+            expr_uses_read_text_file(left) || expr_uses_read_text_file(right)
+        }
+        hir::ExprKind::RecordLiteral { fields, .. } => {
+            fields.iter().any(|field| expr_uses_read_text_file(&field.value))
+        }
+        hir::ExprKind::Some(value)
+        | hir::ExprKind::Ok(value)
+        | hir::ExprKind::Error(value) => expr_uses_read_text_file(value),
         hir::ExprKind::Integer(_)
         | hir::ExprKind::Decimal(_)
         | hir::ExprKind::Boolean(_)
@@ -561,9 +964,10 @@ export define orderStatus as enum with
     cancelled
 end
 
-export define function normalizeStatus
-    given wasPaid as boolean
-    return orderStatus
+function normalizeStatus
+    visibility public
+    parameter wasPaid as boolean
+    returns orderStatus
 begin
     if wasPaid then
         return orderStatus.paid
@@ -593,21 +997,34 @@ end
             r#"
 module examples.collections
 
-export define function lookupScore
-    given name as text
-    return integer
+function lookupScore
+    visibility public
+    parameter name as text
+    returns integer
 begin
-    let numbers as list of integer = [1, 2, 3]
-    let scores as map of text to integer = {
-        "ada": 10,
-        "grace": 9
-    }
-
-    if name == "numbers" then
-        return numbers[1]
+    let numbers as list of integer = list
+    begin
+        value 1
+        value 2
+        value 3
+    end
+    let scores as map of text to integer = map
+    begin
+        key "ada" value 10
+        key "grace" value 9
     end
 
-    return scores[name]
+    set value in numbers at index 1 to 99
+    set value in scores for key "ada" to 11
+
+    set value in numbers at index 1 to 99
+    set value in scores for key "ada" to 11
+
+    if name == "numbers" then
+        return value in numbers at index 1
+    end
+
+    return value in scores for key name
 end
 "#,
         );
